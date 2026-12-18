@@ -346,7 +346,10 @@ int ulink_host_read_events(ulink_host_t *h, uint8_t node)
 	if (count)
 		n->ack_seq = pl[0];
 	uint16_t now = ulink_get16(pl + 1);
-	const uint8_t *e = pl + ULINK_EVENT_HDR_LEN;
+	/* the callback may query the bus, which reuses h->resp: dispatch from a copy */
+	uint8_t ev[ULINK_EVENT_READ_MAX * ULINK_EVENT_LEN];
+	memcpy(ev, pl + ULINK_EVENT_HDR_LEN, (size_t)count * ULINK_EVENT_LEN);
+	const uint8_t *e = ev;
 	for (uint8_t i = 0; i < count; i++, e += ULINK_EVENT_LEN) {
 		uint16_t age = (uint16_t)(now - ulink_get16(e + 3));
 		if (h->on_event)

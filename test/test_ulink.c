@@ -266,6 +266,16 @@ static void log_event(void *user, uint8_t node, uint8_t id, uint16_t value, uint
 	l->count++;
 }
 
+/* an app that queries the bus from inside the event callback */
+static ev_log_t reentrant_log;
+static int reentrant_node;
+static void query_in_callback(void *user, uint8_t node, uint8_t id, uint16_t value, uint32_t t_us)
+{
+	uint16_t v[24];
+	log_event(user, node, id, value, t_us);
+	CHECK_EQ(ulink_host_get(&host, (uint8_t)reentrant_node, P_LED, v, 24), 0); /* reuses h->resp */
+}
+
 static void test_events(void)
 {
 	ev_log_t log;
@@ -304,6 +314,20 @@ static void test_events(void)
 	CHECK_EQ(ulink_host_read_events(&host, (uint8_t)node_of(1)), 2);
 	CHECK_EQ(ulink_host_read_events(&host, (uint8_t)node_of(1)), 0);
 	CHECK_EQ(log.count, 2);
+
+	/* the callback may query the bus: the rest of the batch stays intact */
+	memset(&reentrant_log, 0, sizeof(reentrant_log));
+	reentrant_node = node_of(0);
+	ulink_host_on_event(&host, query_in_callback, &reentrant_log);
+	for (int i = 0; i < 4; i++)
+		ulink_node_post(nd, (uint8_t)(P_BTN + 16 + i), (uint16_t)(100 + i));
+	CHECK_EQ(ulink_host_read_events(&host, (uint8_t)node_of(1)), 4);
+	CHECK_EQ(reentrant_log.count, 4);
+	for (int i = 0; i < 4 && i < reentrant_log.count; i++) {
+		CHECK_EQ(reentrant_log.id[i], P_BTN + 16 + i);
+		CHECK_EQ(reentrant_log.value[i], 100 + i);
+	}
+	ulink_host_on_event(&host, log_event, &log);
 
 	/* notify off: no events */
 	CHECK_EQ(ulink_host_notify(&host, (uint8_t)node_of(1), P_BTN, 24, false), 0);
