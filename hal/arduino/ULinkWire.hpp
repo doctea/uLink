@@ -1,0 +1,145 @@
+/*
+ * uLink — Arduino Wire HALs.
+ *
+ * Host: any core with TwoWire (ESP32, Teensy, RP2040, STM32duino).
+ * Node: Arduino cores with Wire target mode. Limits of this path, to be settled by
+ *       the PY32 silicon test (phase 0): most Wire implementations do not accept the
+ *       general call (no SYNC/LATCH) and run onReceive/onRequest with their own
+ *       buffering. The bare-metal LL HAL (hal/py32_ll) is the reference node port.
+ *
+ * NOT YET VERIFIED ON HARDWARE.
+ *
+ * MIT License - (c) 2026 - Romulo Silva - contact@midilab.co
+ */
+#ifndef ULINK_WIRE_HPP
+#define ULINK_WIRE_HPP
+
+#include <Arduino.h>
+#include <Wire.h>
+#include "../../cpp/ULink.hpp"
+
+namespace ulink {
+
+/* ---- host ---- */
+
+struct WireBus {
+	TwoWire *wire;
+	int8_t irq_pin; /* -1: polled bus */
+
+	static int xfer(void *ctx, uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn)
+	{
+		TwoWire *wire = static_cast<WireBus *>(ctx)->wire;
+		if (wn) {
+			wire->beginTransmission(addr);
+			if (wire->write(w, wn) != wn) {
+				wire->endTransmission(true);
+				return -1;
+			}
+			/* keep the bus (repeated START) when a read follows */
+			if (wire->endTransmission(rn == 0) != 0)
+				return -1;
+		}
+		if (rn) {
+			size_t got = wire->requestFrom(addr, rn);
+			if (got != rn) {
+				while (wire->available())
+					wire->read();
+				return -1;
+			}
+			for (size_t i = 0; i < rn; i++)
+				r[i] = (uint8_t)wire->read();
+		}
+		return 0;
+	}
+	static uint32_t micros_(void *) { return micros(); }
+	static void delay_(void *, uint32_t ms) { delay(ms); }
+	static bool irq(void *ctx)
+	{
+		int8_t pin = static_cast<WireBus *>(ctx)->irq_pin;
+		return pin >= 0 && digitalRead(pin) == LOW;
+	}
+};
+
+static const ulink_host_hal_t wire_host_hal = { WireBus::xfer, WireBus::micros_, WireBus::delay_, WireBus::irq };
+static const ulink_host_hal_t wire_host_hal_polled = { WireBus::xfer, WireBus::micros_, WireBus::delay_, nullptr };
+
+/*
+ * Wire must already be configured (pins, clock, setTimeOut / finite timeout).
+ * irq_pin: the bus IRQ line (pull-up on the brain board), -1 for a polled bus.
+ */
+inline void beginWireHost(Host &host, WireBus &bus, TwoWire &wire, int8_t irq_pin)
+{
+	bus.wire = &wire;
+	bus.irq_pin = irq_pin;
+	if (irq_pin >= 0)
+		pinMode(irq_pin, INPUT);
+	host.begin(irq_pin >= 0 ? &wire_host_hal : &wire_host_hal_polled, &bus);
+}
+
+/* ---- node (Wire target mode) ---- */
+
+class WireNode {
+public:
+	/* one node per MCU */
+	static void begin(Node &node, TwoWire &wire, int8_t irq_pin, const ulink_identity_t &id,
+	                  const ulink_desc_t *groups, uint8_t ngroups, uint8_t persisted_addr = 0)
+	{
+		node_ = &node;
+		wire_ = &wire;
+		irq_pin_ = irq_pin;
+		if (irq_pin >= 0) {
+			digitalWrite(irq_pin, HIGH);
+			pinMode(irq_pin, INPUT); /* released = high-Z (open drain emulation) */
+		}
+		node.begin(&hal_, nullptr, id, groups, ngroups, persisted_addr);
+		wire.onReceive(onReceive);
+		wire.onRequest(onRequest);
+	}
+
+private:
+	static void setAddress(void *, uint8_t addr)
+	{
+		wire_->end();
+		wire_->begin(addr);
+		wire_->onReceive(onReceive);
+		wire_->onRequest(onRequest);
+	}
+	static void irq(void *, bool on)
+	{
+		if (irq_pin_ < 0)
+			return;
+		if (on) {
+			pinMode(irq_pin_, OUTPUT);
+			digitalWrite(irq_pin_, LOW);
+		} else {
+			pinMode(irq_pin_, INPUT);
+		}
+	}
+	static uint32_t micros_(void *) { return micros(); }
+	static void onReceive(int n)
+	{
+		uint8_t buf[ULINK_MAX_REQ];
+		uint8_t len = 0;
+		while (wire_->available() && len < sizeof(buf))
+			buf[len++] = (uint8_t)wire_->read();
+		while (wire_->available())
+			wire_->read();
+		(void)n;
+		node_->receive(false, buf, len);
+	}
+	static void onRequest()
+	{
+		const uint8_t *buf;
+		uint8_t len = node_->response(&buf);
+		wire_->write(buf, len);
+	}
+
+	static inline Node *node_ = nullptr;
+	static inline TwoWire *wire_ = nullptr;
+	static inline int8_t irq_pin_ = -1;
+	static inline const ulink_target_hal_t hal_ = { setAddress, irq, micros_, nullptr, nullptr };
+};
+
+} // namespace ulink
+
+#endif /* ULINK_WIRE_HPP */
