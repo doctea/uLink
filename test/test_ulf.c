@@ -1,3 +1,7 @@
+/* host-only (tests / simulator): empty in Arduino and PlatformIO builds, where a
+ * firmware tree that includes this repo as a submodule compiles every source file */
+#if !defined(ARDUINO)
+
 /* the .ulf written by tools/ulf.py must decode with the C core */
 #include "../src/ulink.h"
 #include <stdio.h>
@@ -17,3 +21,5 @@ int main(int argc, char **argv)
 	printf("ulf ok: module %#x v%d.%d.%d %u bytes\n", h.module_type, h.fw_major, h.fw_minor, h.fw_patch, (unsigned)h.size);
 	return 0;
 }
+
+#endif /* !defined(ARDUINO) */

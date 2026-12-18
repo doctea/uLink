@@ -40,7 +40,8 @@ struct WireBus {
 				return -1;
 		}
 		if (rn) {
-			size_t got = wire->requestFrom(addr, rn);
+			/* (uint8_t, uint8_t) is the one overload every core has; rn <= ULINK_MAX_RESP */
+			size_t got = wire->requestFrom((uint8_t)addr, (uint8_t)rn);
 			if (got != rn) {
 				while (wire->available())
 					wire->read();
@@ -84,14 +85,14 @@ public:
 	static void begin(Node &node, TwoWire &wire, int8_t irq_pin, const ulink_identity_t &id,
 	                  const ulink_desc_t *groups, uint8_t ngroups, uint8_t persisted_addr = 0)
 	{
-		node_ = &node;
-		wire_ = &wire;
-		irq_pin_ = irq_pin;
+		state().node = &node;
+		state().wire = &wire;
+		state().irq_pin = irq_pin;
 		if (irq_pin >= 0) {
 			digitalWrite(irq_pin, HIGH);
 			pinMode(irq_pin, INPUT); /* released = high-Z (open drain emulation) */
 		}
-		node.begin(&hal_, nullptr, id, groups, ngroups, persisted_addr);
+		node.begin(&hal(), nullptr, id, groups, ngroups, persisted_addr);
 		wire.onReceive(onReceive);
 		wire.onRequest(onRequest);
 	}
@@ -99,20 +100,20 @@ public:
 private:
 	static void setAddress(void *, uint8_t addr)
 	{
-		wire_->end();
-		wire_->begin(addr);
-		wire_->onReceive(onReceive);
-		wire_->onRequest(onRequest);
+		state().wire->end();
+		state().wire->begin(addr);
+		state().wire->onReceive(onReceive);
+		state().wire->onRequest(onRequest);
 	}
 	static void irq(void *, bool on)
 	{
-		if (irq_pin_ < 0)
+		if (state().irq_pin < 0)
 			return;
 		if (on) {
-			pinMode(irq_pin_, OUTPUT);
-			digitalWrite(irq_pin_, LOW);
+			pinMode(state().irq_pin, OUTPUT);
+			digitalWrite(state().irq_pin, LOW);
 		} else {
-			pinMode(irq_pin_, INPUT);
+			pinMode(state().irq_pin, INPUT);
 		}
 	}
 	static uint32_t micros_(void *) { return micros(); }
@@ -120,24 +121,28 @@ private:
 	{
 		uint8_t buf[ULINK_MAX_REQ];
 		uint8_t len = 0;
-		while (wire_->available() && len < sizeof(buf))
-			buf[len++] = (uint8_t)wire_->read();
-		while (wire_->available())
-			wire_->read();
+		while (state().wire->available() && len < sizeof(buf))
+			buf[len++] = (uint8_t)state().wire->read();
+		while (state().wire->available())
+			state().wire->read();
 		(void)n;
-		node_->receive(false, buf, len);
+		state().node->receive(false, buf, len);
 	}
 	static void onRequest()
 	{
 		const uint8_t *buf;
-		uint8_t len = node_->response(&buf);
-		wire_->write(buf, len);
+		uint8_t len = state().node->response(&buf);
+		state().wire->write(buf, len);
 	}
 
-	static inline Node *node_ = nullptr;
-	static inline TwoWire *wire_ = nullptr;
-	static inline int8_t irq_pin_ = -1;
-	static inline const ulink_target_hal_t hal_ = { setAddress, irq, micros_, nullptr, nullptr };
+	/* C++11: header-only statics live in inline functions, not static inline members */
+	struct State { Node *node; TwoWire *wire; int8_t irq_pin; };
+	static State &state() { static State s = { nullptr, nullptr, -1 }; return s; }
+	static const ulink_target_hal_t &hal()
+	{
+		static const ulink_target_hal_t h = { setAddress, irq, micros_, nullptr, nullptr };
+		return h;
+	}
 };
 
 } // namespace ulink

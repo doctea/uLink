@@ -8,7 +8,7 @@ TEST = test/test_ulink.c
 
 BUILD = build
 
-.PHONY: test tools-test cpp-check size clean
+.PHONY: test tools-test cpp-check size clean uctrl-test
 
 test: $(BUILD)/test_ulink
 	./$(BUILD)/test_ulink
@@ -28,6 +28,10 @@ tools-test:
 # the C++ wrapper must build as C++11 (uCtrl targets old AVR/Teensy toolchains too)
 cpp-check:
 	printf '#include "cpp/ULink.hpp"\nulink::HostN<4> h; ulink::Node n;\n' | $(CXX) -std=c++11 -Wall -Wextra -Werror -fsyntax-only -x c++ -
+
+# uCtrl link module, both roles, against a uCtrl checkout next to this repo
+uctrl-test:
+	$(MAKE) -C test/uctrl test nolink
 
 # rough code size of each role on the host compiler (use arm-none-eabi-gcc -Os -mthumb for the real numbers)
 size:

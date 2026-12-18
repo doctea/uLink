@@ -1,3 +1,7 @@
+/* host-only (tests / simulator): empty in Arduino and PlatformIO builds, where a
+ * firmware tree that includes this repo as a submodule compiles every source file */
+#if !defined(ARDUINO)
+
 /*
  * uLink — host-side tests on the simulated bus.
  * MIT License - (c) 2026 - Romulo Silva - contact@midilab.co
@@ -460,3 +464,5 @@ int main(void)
 	printf("\n%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
+
+#endif /* !defined(ARDUINO) */

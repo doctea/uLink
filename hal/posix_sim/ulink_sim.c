@@ -1,3 +1,7 @@
+/* host-only (tests / simulator): empty in Arduino and PlatformIO builds, where a
+ * firmware tree that includes this repo as a submodule compiles every source file */
+#if !defined(ARDUINO)
+
 /*
  * uLink — simulated I2C bus (see ulink_sim.h)
  * MIT License - (c) 2026 - Romulo Silva - contact@midilab.co
@@ -238,3 +242,5 @@ static bool h_irq(void *ctx)
 }
 
 const ulink_host_hal_t ulink_sim_host_hal = { ulink_sim_xfer, h_micros, h_delay, h_irq };
+
+#endif /* !defined(ARDUINO) */

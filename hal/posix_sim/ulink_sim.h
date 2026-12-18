@@ -15,6 +15,10 @@
 #include "../../src/ulink_host.h"
 #include "../../src/ulink_node.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define ULINK_SIM_MAX_DEVS   32
 #define ULINK_SIM_FLASH_BASE 0x08000000UL
 #define ULINK_SIM_FLASH_SIZE 0x10000UL /* PY32F003x8: 64 KB */
@@ -71,5 +75,9 @@ void ulink_sim_run(ulink_sim_bus_t *bus, uint32_t us); /* advance time, run main
 
 /* hal entry points (ctx = bus) */
 int ulink_sim_xfer(void *ctx, uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* ULINK_SIM_H */

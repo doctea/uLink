@@ -18,7 +18,7 @@ reflashed in the field over the same two wires.
 | `src/ulink_boot.*` | expander bootloader core (flash over a HAL) |
 | `src/ulink_target.*` | framing + SYS/ADDR shared by node and bootloader |
 | `cpp/ULink.hpp` | C++ wrapper (used by uCtrl), C++11 |
-| `hal/arduino/ULinkWire.hpp` | Arduino `TwoWire` host + target HAL (untested on hardware, C++17) |
+| `hal/arduino/ULinkWire.hpp` | Arduino `TwoWire` host + target HAL (untested on hardware, C++11) |
 | `hal/posix_sim/` | simulated bus for tests (wired-AND collisions, NOR flash, reboots, stalls) |
 | `tools/ulf.py` | pack / inspect `.ulf` firmware files |
 
@@ -34,6 +34,18 @@ make tools-test  # .ulf packer round trip against the C decoder
 make cpp-check   # C++ wrapper builds as C++11
 ```
 
+## Using it in a firmware tree
+
+Add the repo as a git submodule, as uCtrl does in `module/link/uLink`:
+
+```console
+$ git submodule add https://github.com/midilab/uLink.git module/link/uLink
+```
+
+Arduino and PlatformIO compile every source under a sketch's `src/`. The
+host-only sources (tests, simulator) are wrapped in `#if !defined(ARDUINO)`, so
+they compile to nothing there. Firmware uses `src/`, `cpp/` and `hal/arduino/`.
+
 ## Status
 
 | Part | State |
@@ -42,7 +54,8 @@ make cpp-check   # C++ wrapper builds as C++11
 | host / node / boot cores | tested on the simulator: 16-node random enumeration ×300, forced collisions, events/acks, latch, flash with power loss and bus stalls |
 | Arduino host HAL | written, not yet run on an ESP32-S3 |
 | PY32 node + bootloader port | **blocked on the phase 0 silicon test** (I²C slave + stretching, general call, VTOR, flash IAP, code size) |
-| uCtrl integration | next, see the plan in uMODULAR `v2/ARCHITECTURE.md` |
+| uCtrl integration (brain) | `uCtrl/module/link`: `plugLink()` on din/dout/ain, tested end to end on the simulator (`make uctrl-test`). ESP32 task path not yet run on hardware |
+| uCtrl integration (expander) | `initLinkNode()` + `exportDin/Dout/Ain()` + `param()` over Arduino Wire target mode, tested on the host. PY32 build waits on phase 0 |
 
 ## Usage sketch (brain, uCtrl-free)
 
