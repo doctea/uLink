@@ -170,3 +170,20 @@ void ulink_boot_info_decode(ulink_boot_info_t *i, const uint8_t in[ULINK_BOOT_IN
 	i->image_max = ulink_get32(in + 7);
 	i->t_page_ms = in[11];
 }
+
+const ulink_desc_t *ulink_desc_find(const ulink_desc_t *groups, uint8_t ngroups, unsigned id)
+{
+	for (uint8_t g = 0; g < ngroups; g++)
+		if (id >= groups[g].first_id && id < (unsigned)groups[g].first_id + groups[g].count)
+			return &groups[g];
+	return NULL;
+}
+
+bool ulink_desc_in_range(const ulink_desc_t *d, uint16_t v)
+{
+	if (d->type == ULINK_T_S16)
+		return (int16_t)v >= (int16_t)d->min && (int16_t)v <= (int16_t)d->max;
+	if (d->type == ULINK_T_BITS16 || d->type == ULINK_T_TRIGGER)
+		return true;
+	return v >= d->min && v <= d->max;
+}

@@ -12,7 +12,14 @@
 /* ---- target hal ---- */
 
 static void t_set_address(void *ctx, uint8_t addr) { (void)ctx; (void)addr; }
-static void t_irq(void *ctx, bool on) { ((ulink_sim_dev_t *)ctx)->irq = on; }
+static void t_irq(void *ctx, bool on)
+{
+	ulink_sim_dev_t *d = ctx;
+	d->irq = on;
+	if (on && (d->in_boot || d->node.t.line != ULINK_LINE_IRQ))
+		d->line_abuse = true;
+}
+static void t_line(void *ctx, uint8_t mode) { (void)ctx; (void)mode; }
 static uint32_t t_micros(void *ctx) { return (uint32_t)((ulink_sim_dev_t *)ctx)->bus->now_us; }
 static void t_persist(void *ctx, uint8_t addr)
 {
@@ -22,7 +29,7 @@ static void t_persist(void *ctx, uint8_t addr)
 }
 static void t_reset(void *ctx, bool boot) { ((ulink_sim_dev_t *)ctx)->reset_req = boot ? ULINK_RESET_BOOT : ULINK_RESET_APP; }
 
-static const ulink_target_hal_t sim_target_hal = { t_set_address, t_irq, t_micros, t_persist, t_reset };
+static const ulink_target_hal_t sim_target_hal = { t_set_address, t_irq, t_micros, t_persist, t_reset, t_line };
 
 /* ---- flash hal ---- */
 
@@ -85,6 +92,16 @@ void ulink_sim_dev_init(ulink_sim_dev_t *d, const ulink_identity_t *ident, const
 	memset(d->flash, 0xFF, sizeof(d->flash));
 }
 
+void ulink_sim_dev_module(ulink_sim_dev_t *d, ulink_identity_t *ident, const ulink_contract_t *c)
+{
+	ident->vendor = c->vendor;
+	ident->module_type = c->module_type;
+	ulink_sim_dev_init(d, ident, c->params, c->nparams);
+	d->mask_id = c->mask_id;
+	d->mask_first = c->mask_first;
+	d->mask_count = c->mask_count;
+}
+
 void ulink_sim_dev_factory_image(ulink_sim_dev_t *d, const uint8_t *image, uint32_t size,
                                  uint8_t fw_major, uint8_t fw_minor, uint8_t fw_patch)
 {
@@ -113,7 +130,9 @@ static void dev_start(ulink_sim_dev_t *d)
 	id.fw_major = d->boot.t.id.fw_major; /* the app reports the version it was built with */
 	id.fw_minor = d->boot.t.id.fw_minor;
 	id.fw_patch = d->boot.t.id.fw_patch;
-	ulink_node_init(&d->node, &sim_target_hal, d, &id, d->groups, d->ngroups, d->persisted);
+	ulink_contract_t c = { d->ident.vendor, d->ident.module_type, d->groups, d->ngroups, d->mask_id, d->mask_first, d->mask_count };
+	d->contract = c;
+	ulink_node_init(&d->node, &sim_target_hal, d, &id, &d->contract, d->persisted);
 	if (d->app_setup)
 		d->app_setup(d);
 }
@@ -160,6 +179,13 @@ static void main_loops(ulink_sim_bus_t *bus)
 	}
 }
 
+void ulink_sim_sync(ulink_sim_bus_t *bus)
+{
+	for (int i = 0; i < bus->ndev; i++)
+		if (bus->dev[i]->attached && !bus->dev[i]->in_boot)
+			ulink_node_sync(&bus->dev[i]->node);
+}
+
 void ulink_sim_run(ulink_sim_bus_t *bus, uint32_t us)
 {
 	bus->now_us += us;
@@ -180,7 +206,7 @@ int ulink_sim_xfer(void *ctx, uint8_t addr, const uint8_t *w, size_t wn, uint8_t
 		ulink_sim_dev_t *d = bus->dev[i];
 		if (!d->attached)
 			continue;
-		if (gc ? !d->in_boot : ulink_sim_addr(d) == addr) {
+		if (gc || ulink_sim_addr(d) == addr) {
 			if (bus->stall_nack && d->in_boot && d->boot.t.busy)
 				continue;
 			match[nm++] = d;
@@ -235,6 +261,8 @@ static void h_delay(void *ctx, uint32_t ms) { ulink_sim_run(ctx, ms * 1000); }
 static bool h_irq(void *ctx)
 {
 	ulink_sim_bus_t *bus = ctx;
+	if (bus->irq_stuck)
+		return true;
 	for (int i = 0; i < bus->ndev; i++)
 		if (bus->dev[i]->attached && bus->dev[i]->irq)
 			return true;

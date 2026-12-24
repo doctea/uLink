@@ -4,8 +4,9 @@
  * Host: any core with TwoWire (ESP32, Teensy, RP2040, STM32duino).
  * Node: Arduino cores with Wire target mode. Limits of this path, to be settled by
  *       the PY32 silicon test (phase 0): most Wire implementations do not accept the
- *       general call (no SYNC/LATCH) and run onReceive/onRequest with their own
- *       buffering. The bare-metal LL HAL (hal/py32_ll) is the reference node port.
+ *       general call, so EVICT (moving off another chip's address) doesn't reach them, and
+ *       they run onReceive/onRequest with their own buffering. The bare-metal port in
+ *       hal/py32 is the reference node port.
  *
  * NOT YET VERIFIED ON HARDWARE.
  *
@@ -67,6 +68,7 @@ static const ulink_host_hal_t wire_host_hal_polled = { WireBus::xfer, WireBus::m
 /*
  * Wire must already be configured (pins, clock, setTimeOut / finite timeout).
  * irq_pin: the bus IRQ line (pull-up on the brain board), -1 for a polled bus.
+ * For a SYNC port use beginWireHostSync() and pulse the pin on every clock tick.
  */
 inline void beginWireHost(Host &host, WireBus &bus, TwoWire &wire, int8_t irq_pin)
 {
@@ -77,13 +79,23 @@ inline void beginWireHost(Host &host, WireBus &bus, TwoWire &wire, int8_t irq_pi
 	host.begin(irq_pin >= 0 ? &wire_host_hal : &wire_host_hal_polled, &bus);
 }
 
+/* pin 3 of this port is SYNC: an output, idle low, one rising edge per clock tick */
+inline void beginWireHostSync(Host &host, WireBus &bus, TwoWire &wire, uint8_t sync_pin)
+{
+	digitalWrite(sync_pin, LOW);
+	pinMode(sync_pin, OUTPUT);
+	beginWireHost(host, bus, wire, -1);
+	host.line(ULINK_LINE_SYNC);
+}
+
 /* ---- node (Wire target mode) ---- */
 
 class WireNode {
 public:
-	/* one node per MCU */
-	static void begin(Node &node, TwoWire &wire, int8_t irq_pin, const ulink_identity_t &id,
-	                  const ulink_desc_t *groups, uint8_t ngroups, uint8_t persisted_addr = 0)
+	/* one node per MCU. irq_pin: the pin on bus pin 3 (IRQ or SYNC, the brain decides),
+	 * -1 when it isn't wired: outputs then apply on arrival, inputs need a polled port */
+	static bool begin(Node &node, TwoWire &wire, int8_t irq_pin, const ulink_identity_t &id,
+	                  const ulink_contract_t &contract, uint8_t persisted_addr = 0)
 	{
 		state().node = &node;
 		state().wire = &wire;
@@ -92,9 +104,11 @@ public:
 			digitalWrite(irq_pin, HIGH);
 			pinMode(irq_pin, INPUT); /* released = high-Z (open drain emulation) */
 		}
-		node.begin(&hal(), nullptr, id, groups, ngroups, persisted_addr);
+		if (!node.begin(&hal(), nullptr, id, contract, persisted_addr))
+			return false;
 		wire.onReceive(onReceive);
 		wire.onRequest(onRequest);
+		return true;
 	}
 
 private:
@@ -116,6 +130,16 @@ private:
 			pinMode(state().irq_pin, INPUT);
 		}
 	}
+	static void line(void *, uint8_t mode)
+	{
+		if (state().irq_pin < 0)
+			return;
+		if (mode == ULINK_LINE_SYNC)
+			attachInterrupt(digitalPinToInterrupt(state().irq_pin), onSync, RISING);
+		else
+			detachInterrupt(digitalPinToInterrupt(state().irq_pin));
+	}
+	static void onSync() { state().node->sync(); }
 	static uint32_t micros_(void *) { return micros(); }
 	static void onReceive(int n)
 	{
@@ -140,8 +164,10 @@ private:
 	static State &state() { static State s = { nullptr, nullptr, -1 }; return s; }
 	static const ulink_target_hal_t &hal()
 	{
-		static const ulink_target_hal_t h = { setAddress, irq, micros_, nullptr, nullptr };
-		return h;
+		static const ulink_target_hal_t wired = { setAddress, irq, micros_, nullptr, nullptr, line };
+		/* without line() the node doesn't offer SYNC: no edge would ever apply a staged value */
+		static const ulink_target_hal_t unwired = { setAddress, irq, micros_, nullptr, nullptr, nullptr };
+		return state().irq_pin >= 0 ? wired : unwired;
 	}
 };
 

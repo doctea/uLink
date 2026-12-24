@@ -21,7 +21,7 @@ enum { P_BTN = 0, P_LED = 32, P_CV = 56, P_WO = 60 };
 static const ulink_desc_t strip_groups[] = {
 	{ P_BTN, 24, ULINK_T_BOOL, ULINK_P_R | ULINK_P_NOTIFY | ULINK_P_NOTIFY_ON, 0, 1, "button" },
 	{ P_LED, 24, ULINK_T_U16, ULINK_P_R | ULINK_P_W, 0, 255, "led" },
-	{ P_CV, 4, ULINK_T_S16, ULINK_P_R | ULINK_P_W | ULINK_P_LATCHED, (uint16_t)-5000, 5000, "cv" },
+	{ P_CV, 4, ULINK_T_S16, ULINK_P_R | ULINK_P_W | ULINK_P_SYNC, (uint16_t)-5000, 5000, "cv" },
 	{ P_WO, 1, ULINK_T_U16, ULINK_P_W, 0, 1000, "wo" },
 };
 #define NGROUPS (uint8_t)(sizeof(strip_groups) / sizeof(strip_groups[0]))
@@ -181,13 +181,8 @@ static void test_assigned_collision(void)
 
 static int writes_seen;
 static void on_write(void *user, uint8_t id, uint16_t v) { (void)user; (void)id; (void)v; writes_seen++; }
-static uint8_t last_sync_cmd, last_sync_arg;
-static void on_sync(void *user, uint8_t cmd, const uint8_t *p, uint8_t len)
-{
-	(void)user;
-	last_sync_cmd = cmd;
-	last_sync_arg = len ? p[0] : 0xEE;
-}
+static uint32_t last_tick;
+static void on_sync(void *user, uint32_t tick) { (void)user; last_tick = tick; }
 static void app_setup(ulink_sim_dev_t *d) { ulink_node_set_callbacks(&d->node, on_write, on_sync, d); }
 
 static void test_params(void)
@@ -228,23 +223,6 @@ static void test_params(void)
 	CHECK_EQ(ulink_host_set_checked(&host, (uint8_t)n, P_LED + 22, two, 2), ULINK_BAD_ARG);
 	CHECK_EQ(ulink_node_value(&devs[0].node, P_LED + 22), 220); /* applied whole or not at all */
 	CHECK_EQ(ulink_host_get(&host, (uint8_t)n, 61, back, 1), ULINK_BAD_ARG);           /* no such id */
-
-	/* latched CV on two modules: nothing moves until the broadcast */
-	uint16_t cv = (uint16_t)-1234;
-	int n1 = node_of(1);
-	CHECK_EQ(ulink_host_set_checked(&host, (uint8_t)n, P_CV, &cv, 1), 0);
-	CHECK_EQ(ulink_host_set_checked(&host, (uint8_t)n1, P_CV + 3, &cv, 1), 0);
-	CHECK_EQ((int16_t)ulink_node_value(&devs[0].node, P_CV), -5000);
-	CHECK_EQ(ulink_host_latch(&host, 0xFF), 0);
-	CHECK_EQ((int16_t)ulink_node_value(&devs[0].node, P_CV), -1234);
-	CHECK_EQ((int16_t)ulink_node_value(&devs[1].node, P_CV + 3), -1234);
-	CHECK_EQ(last_sync_cmd, ULINK_SYNC_LATCH);
-	cv = (uint16_t)-5001;
-	CHECK_EQ(ulink_host_set_checked(&host, (uint8_t)n, P_CV, &cv, 1), ULINK_BAD_ARG);
-
-	CHECK_EQ(ulink_host_transport(&host, 1), 0);
-	CHECK_EQ(last_sync_cmd, ULINK_SYNC_TRANSPORT);
-	CHECK_EQ(last_sync_arg, 1);
 
 	/* a corrupted request is detected by the node and retried by the host */
 	bus.corrupt_req = 1;
@@ -350,6 +328,429 @@ static void test_events(void)
 		got += ulink_host_service(&host);
 	CHECK_EQ(got, ULINK_NODE_QUEUE);
 	CHECK(!ulink_sim_host_hal.irq_asserted(&bus));
+}
+
+/* ---- pin 3: SYNC, staging, clock ---- */
+
+enum { G_GATE = 0, G_MASK = 16, G_PLAIN = 17 };
+static const ulink_desc_t gate_groups[] = {
+	{ G_GATE, 16, ULINK_T_BOOL, ULINK_P_R | ULINK_P_W, 0, 1, "gate" },
+	{ G_MASK, 1, ULINK_T_BITS16, ULINK_P_R | ULINK_P_W | ULINK_P_SYNC, 0, 0xFFFF, "gates" },
+	{ G_PLAIN, 1, ULINK_T_U16, ULINK_P_R | ULINK_P_W, 0, 9, "mode" },
+};
+static const ulink_desc_t cv_groups[] = {
+	{ 0, 16, ULINK_T_S16, ULINK_P_R | ULINK_P_W | ULINK_P_SYNC, (uint16_t)-32768, 32767, "cv" },
+};
+static void gate_setup(ulink_sim_dev_t *d) { ulink_node_link_mask(&d->node, G_MASK, G_GATE, 16); }
+
+/* devs[0] = cv16, devs[1] = gate16, devs[2] = track_strip */
+static void setup_rack(uint8_t line)
+{
+	setup(3, NULL);
+	devs[0].groups = cv_groups;
+	devs[0].ngroups = 1;
+	devs[1].groups = gate_groups;
+	devs[1].ngroups = 3;
+	devs[1].app_setup = gate_setup;
+	for (int i = 0; i < 3; i++)
+		ulink_sim_power_cycle(&devs[i]);
+	host.line = line;
+	CHECK_EQ(ulink_host_enumerate(&host), 3);
+}
+
+static void test_sync(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t cv = (uint8_t)node_of(0), gate = (uint8_t)node_of(1), strip = (uint8_t)node_of(2);
+	CHECK_EQ(nodes[cv].line, ULINK_LINE_SYNC);
+	CHECK(nodes[cv].id.caps & ULINK_CAP_SYNC);
+	CHECK(!(nodes[cv].id.caps & ULINK_CAP_IRQ)); /* output only */
+	CHECK(nodes[cv].needs_clock);
+	CHECK_EQ(ulink_host_clock(&host, true, 96, 1000), 0);
+	CHECK(!nodes[cv].needs_clock);
+	CHECK(devs[0].node.running);
+	CHECK_EQ(devs[0].node.ppqn, 96);
+
+	/* two modules, nothing moves before the edge, everything moves on it */
+	uint16_t v[3] = { 100, 200, (uint16_t)-300 }, all = 0x8001;
+	CHECK_EQ(ulink_host_stage(&host, cv, 0, 0x8011, v), 0); /* channels 0, 4, 15 */
+	CHECK_EQ(ulink_host_stage(&host, gate, G_MASK, 1, &all), 0);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 0), 0);
+	CHECK_EQ(ulink_node_value(&devs[1].node, G_MASK), 0);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 0), 100);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 4), 200);
+	CHECK_EQ((int16_t)ulink_node_value(&devs[0].node, 15), -300);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 1), 0);
+	CHECK_EQ(ulink_node_value(&devs[1].node, G_MASK), 0x8001);
+	CHECK_EQ(ulink_node_value(&devs[1].node, G_GATE + 15), 1);
+	CHECK_EQ(devs[0].node.next_tick, 1001);
+
+	/* a live SET is applied at once and wins over an older staged value */
+	CHECK_EQ(ulink_host_stage(&host, cv, 0, 1, &v[0]), 0);
+	CHECK_EQ(ulink_host_set(&host, cv, 0, &v[1], 1), 0);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 0), 200);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 0), 200);
+
+	/* refused as a whole: parameter that can't be staged, value out of range */
+	uint16_t two[2] = { 1, 3 };
+	uint8_t p[7] = { G_MASK, 3, 0 };
+	ulink_put16(p + 3, two[0]);
+	ulink_put16(p + 5, two[1]);
+	CHECK_EQ(ulink_host_query(&host, nodes[gate].addr, ULINK_PARAM_STAGE, p, 7, ULINK_STATUS_LEN), ULINK_DENIED);
+	CHECK_EQ(ulink_host_query(&host, nodes[gate].addr, ULINK_PARAM_STAGE, p, 6, ULINK_STATUS_LEN), ULINK_BAD_LEN);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(ulink_node_value(&devs[1].node, G_MASK), 0x8001);
+
+	/* a track_strip in the SYNC port never touches the line; its buttons are polled */
+	ev_log_t log;
+	memset(&log, 0, sizeof(log));
+	ulink_host_on_event(&host, log_event, &log);
+	ulink_node_post(&devs[2].node, P_BTN + 4, 1);
+	CHECK(!devs[2].irq);
+	ulink_sim_run(&bus, 2500);
+	CHECK_EQ(ulink_host_service(&host), 1);
+	CHECK_EQ(log.id[0], P_BTN + 4);
+	CHECK_EQ(nodes[strip].line, ULINK_LINE_SYNC);
+	for (int i = 0; i < 3; i++)
+		CHECK(!devs[i].line_abuse);
+}
+
+/* a module that loads its hardware early: `loaded` is the shift register, `out` the outputs */
+static uint16_t loaded, out;
+static int live_writes;
+static void gate_stage(void *user, uint8_t id, uint16_t v) { (void)user; if (id == G_MASK) loaded = v; }
+static void gate_sync(void *user, uint32_t tick) { (void)user; (void)tick; out = loaded; }
+static void gate_write(void *user, uint8_t id, uint16_t v)
+{
+	(void)user;
+	live_writes++;
+	if (id == G_MASK)
+		loaded = out = v;
+}
+static void test_preload(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t gate = (uint8_t)node_of(1);
+	ulink_node_t *n = &devs[1].node;
+	uint16_t v = 0x00F0, on = 1;
+	loaded = out = 0;
+	live_writes = 0;
+	ulink_node_set_callbacks(n, gate_write, gate_sync, NULL);
+	ulink_node_on_stage(n, gate_stage);
+	CHECK_EQ(ulink_host_clock(&host, true, 96, 0), 0);
+	CHECK_EQ(ulink_host_stage(&host, gate, G_MASK, 1, &v), 0);
+	CHECK(loaded == 0x00F0 && out == 0);
+	ulink_sim_sync(&bus);
+	CHECK(out == 0x00F0 && ulink_node_value(n, G_MASK) == 0x00F0);
+	CHECK_EQ(live_writes, 0); /* on_sync already did it */
+
+	/* a gate played live between two edges sounds now and survives the next edge */
+	v = 0x0F00;
+	CHECK_EQ(ulink_host_stage(&host, gate, G_MASK, 1, &v), 0);
+	CHECK_EQ(ulink_host_set(&host, gate, G_GATE, &on, 1), 0);
+	CHECK(out == 0x00F1 && live_writes == 1);
+	ulink_sim_sync(&bus);
+	CHECK(out == 0x0F01 && ulink_node_value(n, G_MASK) == 0x0F01 && ulink_node_value(n, G_GATE) == 1);
+
+	/* stop drops what was staged: it must not sound on the first tick after the next start */
+	v = 0xFFFF;
+	CHECK_EQ(ulink_host_stage(&host, gate, G_MASK, 1, &v), 0);
+	CHECK_EQ(ulink_host_clock(&host, false, 96, 0), 0);
+	CHECK_EQ(ulink_host_clock(&host, true, 96, 0), 0);
+	ulink_sim_sync(&bus);
+	CHECK(out == 0x0F01 && ulink_node_value(n, G_MASK) == 0x0F01);
+
+	/* single gates are live only */
+	uint8_t p[5] = { G_GATE, 1, 0, 1, 0 };
+	CHECK_EQ(ulink_host_query(&host, nodes[gate].addr, ULINK_PARAM_STAGE, p, 5, ULINK_STATUS_LEN), ULINK_DENIED);
+}
+
+/* the wrong port: a CV module where pin 3 is IRQ still works, on arrival */
+static void test_wrong_port(void)
+{
+	setup_rack(ULINK_LINE_IRQ);
+	uint8_t cv = (uint8_t)node_of(0);
+	uint16_t v = 1234;
+	CHECK_EQ(nodes[cv].line, ULINK_LINE_OFF);
+	CHECK_EQ(ulink_host_stage(&host, cv, 3, 1, &v), 0);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 3), 1234);
+	ulink_sim_sync(&bus); /* IRQ edges of other modules are not ticks */
+	CHECK_EQ(devs[0].node.next_tick, 0);
+	uint8_t p[5] = { 0, 1, 0, 5, 0 };
+	CHECK_EQ(ulink_host_query(&host, nodes[cv].addr, ULINK_PARAM_STAGE, p, 5, ULINK_STATUS_LEN), ULINK_DENIED);
+}
+
+/* the SYNC interrupt lands in the middle of a STAGE frame */
+static int preempt_at;
+static ulink_node_t *preempt_node;
+static void preempt(void *user, uint8_t id, uint16_t v)
+{
+	(void)user; (void)v;
+	if (id == preempt_at)
+		ulink_node_sync(preempt_node);
+}
+static void test_stage_not_torn(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t cv = (uint8_t)node_of(0);
+	uint16_t v[16];
+	for (int k = 0; k < 16; k++) {
+		for (int i = 0; i < 16; i++)
+			v[i] = (uint16_t)(1000 + k);
+		ulink_host_stage(&host, cv, 0, 0xFFFF, v); /* left staged: the next frame replaces it */
+		for (int i = 0; i < 16; i++)
+			v[i] = (uint16_t)(2000 + k);
+		uint16_t before = ulink_node_value(&devs[0].node, 0);
+		preempt_at = k;
+		preempt_node = &devs[0].node;
+		ulink_node_on_stage(&devs[0].node, preempt);
+		ulink_host_stage(&host, cv, 0, 0xFFFF, v);
+		ulink_node_on_stage(&devs[0].node, NULL);
+		for (int i = 0; i < 16; i++)
+			CHECK_EQ(ulink_node_value(&devs[0].node, (uint8_t)i), before);
+		ulink_sim_sync(&bus);
+		for (int i = 0; i < 16; i++)
+			CHECK_EQ(ulink_node_value(&devs[0].node, (uint8_t)i), 2000 + k);
+	}
+}
+
+static void test_set_mask(void)
+{
+	setup_rack(ULINK_LINE_IRQ);
+	uint8_t gate = (uint8_t)node_of(1), strip = (uint8_t)node_of(2);
+	uint16_t v[3] = { 7, 8, 9 }, back[16], bad[2] = { 1, 256 };
+	unsigned long x = bus.xfers;
+	CHECK_EQ(ulink_host_set_mask(&host, strip, P_LED, 0x8101, v), 0);
+	CHECK_EQ(bus.xfers - x, 1);
+	CHECK_EQ(ulink_host_get(&host, strip, P_LED, back, 16), 0);
+	CHECK(back[0] == 7 && back[1] == 0 && back[8] == 8 && back[15] == 9);
+	CHECK_EQ(ulink_host_set_mask(&host, strip, P_LED, 0x0003, bad), 0);
+	CHECK_EQ(ulink_node_value(&devs[2].node, P_LED), 7); /* whole or not at all */
+	CHECK_EQ(ulink_host_set_mask(&host, strip, P_LED, 0, v), ULINK_E_ARG);
+
+	/* gates and their mask are the same outputs, reported once under the mask id */
+	uint16_t on = 1, m = 0x00F0;
+	uint8_t id;
+	CHECK_EQ(ulink_host_set(&host, gate, G_GATE + 3, &on, 1), 0);
+	CHECK_EQ(ulink_node_value(&devs[1].node, G_MASK), 0x0008);
+	CHECK(ulink_node_take_dirty(&devs[1].node, &id) && id == G_MASK && !ulink_node_take_dirty(&devs[1].node, &id));
+	CHECK_EQ(ulink_host_set(&host, gate, G_MASK, &m, 1), 0);
+	CHECK_EQ(ulink_host_get(&host, gate, G_GATE, back, 16), 0);
+	for (int i = 0; i < 16; i++)
+		CHECK_EQ(back[i], (m >> i) & 1);
+}
+
+/* a sequencer that works one tick ahead, with buttons and polling on the same bus */
+static void test_song(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t cv = (uint8_t)node_of(0), gate = (uint8_t)node_of(1);
+	uint32_t period = 1250, bad = 0, late = 0, events = 0; /* 500 BPM at 96 ppqn */
+	uint64_t edge = bus.now_us + period;
+	ev_log_t log;
+	memset(&log, 0, sizeof(log));
+	ulink_host_on_event(&host, log_event, &log);
+	CHECK_EQ(ulink_host_clock(&host, true, 96, 0), 0);
+	uint16_t v[2] = { 0, 1 }, m = 0;
+	ulink_host_stage(&host, cv, 2, 3, v);
+	ulink_host_stage(&host, gate, G_MASK, 1, &m);
+	for (uint32_t t = 0; t < 5000; t++) {
+		if (bus.now_us < edge) /* a read may still be running at the edge: SYNC has its own wire */
+			ulink_sim_run(&bus, (uint32_t)(edge - bus.now_us));
+		edge += period;
+		ulink_sim_sync(&bus); /* tick t */
+		bad += ulink_node_value(&devs[0].node, 2) != (uint16_t)(t & 0x7FFF) || ulink_node_value(&devs[0].node, 3) != (uint16_t)((t + 1) & 0x7FFF);
+		bad += ulink_node_value(&devs[1].node, G_MASK) != (uint16_t)t;
+		bad += devs[0].node.next_tick != t + 1;
+		if (rand() % 8 == 0) {
+			uint8_t b = (uint8_t)(P_BTN + rand() % 24);
+			ulink_node_post(&devs[2].node, b, ulink_node_value(&devs[2].node, b) ^ 1);
+			events++;
+		}
+		v[0] = (uint16_t)((t + 1) & 0x7FFF);
+		v[1] = (uint16_t)((t + 2) & 0x7FFF);
+		m = (uint16_t)(t + 1);
+		ulink_host_stage(&host, cv, 2, 3, v);
+		ulink_host_stage(&host, gate, G_MASK, 1, &m);
+		late += bus.now_us > edge; /* values for the next tick arrived after it */
+		ulink_host_service_one(&host);
+	}
+	CHECK_EQ(bad, 0);
+	CHECK_EQ(late, 0);
+	ulink_sim_run(&bus, 5000);
+	ulink_host_service(&host);
+	CHECK_EQ(log.count, events);
+}
+
+static void test_polling(void)
+{
+	/* IRQ port: output-only modules are never read, and reading stops when the line is released */
+	setup_rack(ULINK_LINE_IRQ);
+	ev_log_t log;
+	memset(&log, 0, sizeof(log));
+	ulink_host_on_event(&host, log_event, &log);
+	unsigned long x = bus.xfers;
+	CHECK_EQ(ulink_host_service(&host), 0);
+	CHECK_EQ(bus.xfers - x, 0);
+	ulink_node_post(&devs[2].node, P_BTN, 1);
+	CHECK_EQ(ulink_host_service(&host), 1);
+	CHECK_EQ(bus.xfers - x, 1);
+
+	/* a line shared with another bus stays low: one empty pass, then give up */
+	bus.irq_stuck = true;
+	x = bus.xfers;
+	CHECK_EQ(ulink_host_service(&host), 0);
+	CHECK_EQ(bus.xfers - x, 1);
+	bus.irq_stuck = false;
+
+	/* a read that failed for good is repeated although IRQ went high */
+	ulink_node_post(&devs[2].node, P_BTN + 1, 1);
+	bus.corrupt_resp = 3;
+	CHECK_EQ(ulink_host_service_one(&host), ULINK_E_PEC);
+	CHECK(!ulink_sim_host_hal.irq_asserted(&bus));
+	CHECK_EQ(ulink_host_service_one(&host), 1);
+	CHECK_EQ(log.count, 2);
+
+	/* polled port: not more often than poll_us, and a backlog is emptied at once */
+	setup_rack(ULINK_LINE_SYNC);
+	ulink_host_on_event(&host, log_event, &log);
+	ulink_sim_run(&bus, 3000);
+	x = bus.xfers;
+	for (int i = 0; i < 5; i++)
+		CHECK_EQ(ulink_host_service_one(&host), 0);
+	CHECK_EQ(bus.xfers - x, 1);
+	for (int i = 0; i < 12; i++)
+		ulink_node_post(&devs[2].node, (uint8_t)(P_BTN + i), 1);
+	ulink_sim_run(&bus, 2000);
+	CHECK_EQ(ulink_host_service(&host), 12);
+}
+
+/* a module of another protocol version is found, but only reflashing may touch it */
+static void test_version(void)
+{
+	setup_rack(ULINK_LINE_IRQ);
+	devs[2].node.t.id.proto = ULINK_PROTO_VERSION - 1;
+	CHECK_EQ(ulink_host_enumerate(&host), 3);
+	uint16_t v = 1;
+	CHECK_EQ(ulink_host_set(&host, (uint8_t)node_of(2), P_LED, &v, 1), ULINK_E_ARG);
+	CHECK_EQ(ulink_host_set(&host, (uint8_t)node_of(0), 0, &v, 1), 0);
+}
+
+/* a bus that loses every SYS_LINE */
+static int no_line_xfer(void *ctx, uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn)
+{
+	if (wn && w[0] == ULINK_SYS_LINE)
+		return -1;
+	return ulink_sim_xfer(ctx, addr, w, wn, r, rn);
+}
+
+/* a module that preloads its hardware: the main loop must not get the value again after the
+ * edge, or it would write it over the next one that is already loaded */
+static void on_stage_nop(void *u, uint8_t id, uint16_t v) { (void)u; (void)id; (void)v; }
+static void test_dirty_live_only(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t cv = (uint8_t)node_of(0), id;
+	uint16_t v = 7;
+	CHECK_EQ(ulink_host_stage(&host, cv, 3, 1, &v), 0);
+	ulink_sim_sync(&bus);
+	CHECK(ulink_node_take_dirty(&devs[0].node, &id) && id == 3); /* no on_stage: polled by the loop */
+	ulink_node_on_stage(&devs[0].node, on_stage_nop);
+	v = 8;
+	CHECK_EQ(ulink_host_stage(&host, cv, 3, 1, &v), 0);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(ulink_node_value(&devs[0].node, 3), 8);
+	CHECK(!ulink_node_take_dirty(&devs[0].node, &id));
+	CHECK_EQ(ulink_host_set(&host, cv, 4, &v, 1), 0);
+	CHECK(ulink_node_take_dirty(&devs[0].node, &id) && id == 4);
+}
+
+static void test_check(void)
+{
+	setup_rack(ULINK_LINE_SYNC);
+	uint8_t cv = (uint8_t)node_of(0);
+	CHECK_EQ(ulink_host_clock(&host, true, 96, 0), 0);
+	ulink_node_set_outputs_off(&devs[0].node, true);
+	for (int i = 0; i < 3; i++)
+		CHECK(ulink_host_check(&host) >= 0);
+	CHECK(nodes[cv].flags & ULINK_F_OUTPUTS_OFF);
+	CHECK(nodes[cv].flags & ULINK_F_LINE);
+	CHECK(!nodes[cv].needs_clock);
+
+	/* a module that rebooted gets pin 3 back and asks for the clock */
+	ulink_sim_power_cycle(&devs[0]);
+	CHECK_EQ(devs[0].node.t.line, ULINK_LINE_OFF);
+	for (int i = 0; i < 3; i++)
+		CHECK(ulink_host_check(&host) >= 0);
+	CHECK_EQ(devs[0].node.t.line, ULINK_LINE_SYNC);
+	CHECK(nodes[cv].needs_clock);
+	CHECK(!(nodes[cv].flags & ULINK_F_OUTPUTS_OFF));
+
+	/* the clock for that module only: what waits on the others stays */
+	uint8_t gate = (uint8_t)node_of(1);
+	uint16_t one = 1;
+	CHECK_EQ(ulink_host_stage(&host, gate, G_MASK, 1, &one), 0);
+	CHECK_EQ(ulink_host_clock_node(&host, cv, true, 96, 500), 0);
+	CHECK(!nodes[cv].needs_clock);
+	CHECK_EQ(devs[0].node.next_tick, 500);
+	CHECK(devs[1].node.staged_mask[G_MASK / 8] >> (G_MASK % 8) & 1);
+	CHECK_EQ(ulink_host_clock_node(&host, 99, true, 96, 0), ULINK_E_ARG);
+
+	/* every try to enable pin 3 fails: the next check() has to try again */
+	ulink_host_hal_t hal = ulink_sim_host_hal;
+	hal.xfer = no_line_xfer;
+	host.hal = &hal;
+	ulink_sim_power_cycle(&devs[0]);
+	for (int i = 0; i < 3; i++)
+		ulink_host_check(&host);
+	CHECK_EQ(devs[0].node.t.line, ULINK_LINE_OFF);
+	CHECK_EQ(nodes[cv].line, ULINK_LINE_OFF);
+	host.hal = &ulink_sim_host_hal;
+	for (int i = 0; i < 3; i++)
+		CHECK(ulink_host_check(&host) >= 0);
+	CHECK_EQ(devs[0].node.t.line, ULINK_LINE_SYNC);
+	CHECK_EQ(nodes[cv].line, ULINK_LINE_SYNC);
+	CHECK(nodes[cv].needs_clock);
+}
+
+/* other chips on the bus: their addresses must never see a byte, and no module may get lost */
+static const uint8_t other_chips[] = { 0x49, 0x4C, 0x4E, 0x10, 0x12 };
+static unsigned long touched;
+static int guarded_xfer(void *ctx, uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn)
+{
+	touched += addr != 0 && memchr(other_chips, addr, sizeof(other_chips)) != NULL;
+	return ulink_sim_xfer(ctx, addr, w, wn, r, rn);
+}
+static void test_skip(void)
+{
+	ulink_host_hal_t hal = ulink_sim_host_hal;
+	uint32_t uids[16];
+	uint8_t addr;
+	int bad = 0, on_skipped = 0;
+	hal.xfer = guarded_xfer;
+	touched = 0;
+	for (int run = 0; run < 200; run++) {
+		for (int i = 0; i < 16; i++)
+			uids[i] = (uint32_t)rand() * 2654435761u + (uint32_t)i;
+		setup(16, uids);
+		devs[3].persisted = 0x12; /* came from a rig without the other chips */
+		ulink_sim_power_cycle(&devs[3]);
+		if (run & 1) { /* a module without an app waits in its bootloader */
+			memset(devs[5].flash, 0xFF, sizeof(devs[5].flash));
+			ulink_sim_power_cycle(&devs[5]);
+		}
+		for (int i = 0; i < 16; i++)
+			on_skipped += memchr(other_chips, ulink_sim_addr(&devs[i]), sizeof(other_chips)) != NULL;
+		ulink_host_init(&host, &hal, &bus, nodes, 24);
+		ulink_host_skip(&host, other_chips, sizeof(other_chips));
+		bad += ulink_host_enumerate(&host) != 16 || !all_unique_and_matching(16);
+		bad += ulink_host_find_uid(&host, devs[7].ident.uid, &addr) != 0;
+	}
+	CHECK_EQ(bad, 0);
+	CHECK_EQ(touched, 0);
+	CHECK(on_skipped > 200);
 }
 
 /* ---- firmware update ---- */
@@ -470,6 +871,17 @@ int main(void)
 		{ "assigned_collision", test_assigned_collision },
 		{ "params", test_params },
 		{ "events", test_events },
+		{ "sync", test_sync },
+		{ "preload", test_preload },
+		{ "wrong_port", test_wrong_port },
+		{ "stage_not_torn", test_stage_not_torn },
+		{ "set_mask", test_set_mask },
+		{ "song", test_song },
+		{ "polling", test_polling },
+		{ "check", test_check },
+		{ "dirty_live_only", test_dirty_live_only },
+		{ "version", test_version },
+		{ "skip", test_skip },
 		{ "flash_power_loss", test_flash_power_loss },
 		{ "flash_rejects", test_flash_rejects },
 	};

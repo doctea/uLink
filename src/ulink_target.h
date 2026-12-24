@@ -29,6 +29,10 @@ typedef struct {
 	void (*persist_address)(void *ctx, uint8_t addr);
 	/* reset the MCU, into the bootloader if to_bootloader */
 	void (*reset)(void *ctx, bool to_bootloader);
+	/* bus pin 3 changes role (ULINK_LINE_*), called from the I2C ISR. SYNC: input, rising edge
+	 * interrupt at the highest priority -> ulink_node_sync(). OFF: input, no interrupt.
+	 * NULL: this port has no SYNC support */
+	void (*line)(void *ctx, uint8_t mode);
 } ulink_target_hal_t;
 
 enum { ULINK_RESET_NONE = 0, ULINK_RESET_APP, ULINK_RESET_BOOT };
@@ -47,6 +51,10 @@ typedef struct {
 	volatile uint8_t busy;
 	volatile uint8_t evt_count;
 	volatile uint8_t drops;
+	uint8_t line;                     /* ULINK_LINE_*, set by the host */
+	bool line_known;                  /* the host has set it since the start */
+	uint8_t damaged;                  /* requests that arrived damaged, wraps */
+	volatile bool outputs_off;
 	uint8_t last_cmd;
 	uint8_t last_result;
 

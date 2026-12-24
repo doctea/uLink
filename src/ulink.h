@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define ULINK_PROTO_VERSION 1
+#define ULINK_PROTO_VERSION 2
 
 /* frames: request [cmd][len][payload][pec], response [result][cmd][len][payload][pec] */
 #define ULINK_MAX_PAYLOAD   68
@@ -38,15 +38,19 @@ enum {
 	ULINK_SYS_IDENTIFY    = 0x01,
 	ULINK_SYS_RESET       = 0x02,
 	ULINK_SYS_ENTER_BOOT  = 0x03,
+	ULINK_SYS_LINE        = 0x04,
 
 	ULINK_ADDR_RELEASE    = 0x10,
 	ULINK_ADDR_REROLL     = 0x11,
 	ULINK_ADDR_ASSIGN     = 0x12,
+	ULINK_ADDR_EVICT      = 0x14, /* general call only, even code only */
 
 	ULINK_PARAM_DESC      = 0x20,
 	ULINK_PARAM_GET       = 0x21,
 	ULINK_PARAM_SET       = 0x22,
 	ULINK_PARAM_NOTIFY    = 0x23,
+	ULINK_PARAM_SET_MASK  = 0x24,
+	ULINK_PARAM_STAGE     = 0x25,
 
 	ULINK_EVENT_READ      = 0x30,
 
@@ -57,14 +61,11 @@ enum {
 	ULINK_BOOT_COMMIT     = 0x44,
 	ULINK_BOOT_RUN        = 0x45,
 
-	/* general call only, even codes only */
-	ULINK_SYNC_LATCH      = 0x50,
-	ULINK_SYNC_TRANSPORT  = 0x52,
-	ULINK_SYNC_TIME       = 0x54
+	ULINK_CLOCK_SET       = 0x50
 };
 
 #define ULINK_SVC(cmd) ((uint8_t)((cmd) >> 4))
-enum { ULINK_SVC_SYS = 0, ULINK_SVC_ADDR, ULINK_SVC_PARAM, ULINK_SVC_EVENT, ULINK_SVC_BOOT, ULINK_SVC_SYNC };
+enum { ULINK_SVC_SYS = 0, ULINK_SVC_ADDR, ULINK_SVC_PARAM, ULINK_SVC_EVENT, ULINK_SVC_BOOT, ULINK_SVC_CLOCK };
 
 /* result codes (response byte 0, STATUS.last_result) */
 enum {
@@ -93,11 +94,16 @@ enum {
 #define ULINK_F_ASSIGNED    0x04
 #define ULINK_F_APP_VALID   0x08
 #define ULINK_F_BUSY        0x10
+#define ULINK_F_OUTPUTS_OFF 0x20 /* the module's outputs are disabled, e.g. its rack supply is missing */
+#define ULINK_F_LINE        0x40 /* the brain gave pin 3 a role, also OFF, since the node started */
 
 /* IDENTIFY caps */
-#define ULINK_CAP_IRQ   0x01
-#define ULINK_CAP_LATCH 0x02
+#define ULINK_CAP_IRQ   0x01 /* has parameters that notify */
+#define ULINK_CAP_SYNC  0x02 /* can take pin 3 as SYNC */
 #define ULINK_CAP_BOOT  0x04
+
+/* what bus pin 3 is on this port. A node never drives it until the host says IRQ */
+enum { ULINK_LINE_OFF = 0, ULINK_LINE_IRQ, ULINK_LINE_SYNC };
 
 /* parameter types */
 enum { ULINK_T_U16 = 0, ULINK_T_S16, ULINK_T_BOOL, ULINK_T_BITS16, ULINK_T_ENUM, ULINK_T_TRIGGER };
@@ -106,7 +112,7 @@ enum { ULINK_T_U16 = 0, ULINK_T_S16, ULINK_T_BOOL, ULINK_T_BITS16, ULINK_T_ENUM,
 #define ULINK_P_R         0x01
 #define ULINK_P_W         0x02
 #define ULINK_P_NOTIFY    0x04
-#define ULINK_P_LATCHED   0x08
+#define ULINK_P_SYNC      0x08 /* can be staged for the next SYNC edge */
 #define ULINK_P_NOTIFY_ON 0x10
 
 #define ULINK_KEY_RESET 0x5AFE
@@ -122,7 +128,7 @@ enum { ULINK_T_U16 = 0, ULINK_T_S16, ULINK_T_BOOL, ULINK_T_BITS16, ULINK_T_ENUM,
 #endif
 
 /* payload sizes */
-#define ULINK_STATUS_LEN    5
+#define ULINK_STATUS_LEN    6
 #define ULINK_IDENTIFY_LEN  24
 #define ULINK_DESC_LEN      16
 #define ULINK_EVENT_LEN     5
@@ -132,6 +138,9 @@ enum { ULINK_T_U16 = 0, ULINK_T_S16, ULINK_T_BOOL, ULINK_T_BITS16, ULINK_T_ENUM,
 
 #define ULINK_GET_MAX        32
 #define ULINK_SET_MAX        32
+#define ULINK_MASK_MAX       16 /* values in one SET_MASK / STAGE */
+#define ULINK_EVICT_MAX      16 /* addresses in one EVICT */
+#define ULINK_CLOCK_LEN      7
 #define ULINK_EVENT_READ_MAX 12
 #define ULINK_BOOT_CHUNK     64
 
@@ -161,6 +170,17 @@ typedef struct {
 	uint16_t max;
 	char name[8];
 } ulink_desc_t;
+
+/* What a module type offers, shared by the brain and the module's firmware: one header per type
+ * in modules/. Ids keep their meaning forever: a new firmware may add parameters, never change them */
+typedef struct {
+	uint16_t vendor;
+	uint16_t module_type;
+	const ulink_desc_t *params; /* groups of consecutive ids */
+	uint8_t nparams;
+	/* optional, mask_count 0 = none: one BITS16 parameter and the BOOLs it mirrors */
+	uint8_t mask_id, mask_first, mask_count;
+} ulink_contract_t;
 
 typedef struct {
 	uint32_t magic;
@@ -199,6 +219,10 @@ uint8_t ulink_dyn_addr_at(uint8_t index);           /* index 0..31 -> pool addre
 bool ulink_is_dyn_addr(uint8_t addr);
 bool ulink_is_assigned_addr(uint8_t addr);
 uint8_t ulink_dyn_addr(const uint8_t uid[ULINK_UID_LEN], uint8_t seed);
+
+/* parameter tables */
+const ulink_desc_t *ulink_desc_find(const ulink_desc_t *groups, uint8_t ngroups, unsigned id); /* NULL: no such id */
+bool ulink_desc_in_range(const ulink_desc_t *d, uint16_t value);
 
 /* codecs */
 void ulink_identity_encode(const ulink_identity_t *id, uint8_t out[ULINK_IDENTIFY_LEN]);

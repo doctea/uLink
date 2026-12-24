@@ -1,4 +1,4 @@
-# uLink protocol — v0.1 (draft)
+# uLink protocol — v0.2 (draft)
 
 uLink is how a **host** (the brain) talks to **nodes** (expander modules) over
 I²C. It is the contract between any brain and any uMODULAR module. The C library
@@ -6,7 +6,8 @@ in this repo is the reference implementation. This document is the authority.
 
 Design goals, in order:
 
-1. **Deterministic on the realtime bus.** Inputs are event-driven through a
+1. **Exact timing.** Outputs change on a hardware edge from the brain's clock,
+   so traffic on the bus can't move them. Inputs are event-driven through a
    shared IRQ line, timestamped at the edge, and never lost silently.
 2. **Self-describing.** A host can drive a module it has never seen by reading
    its parameter table. No per-module driver is needed on the brain.
@@ -27,21 +28,41 @@ All multi-byte fields are **little-endian**.
 | Item | Rule |
 |---|---|
 | Bus | I²C, Standard/Fast mode (100/400 kHz). Clock stretching allowed. |
-| IRQ | Open-drain, active-low, shared per bus, **level-triggered**. Pull-up on the host only. |
+| Pin 3 | One extra wire next to SDA and SCL. The host decides what it is on each port: `SYNC` or `IRQ`. |
 | Pull-ups | Host only (see uMODULAR ARCHITECTURE: 1.2 kΩ). |
-| General call | Nodes **must** accept the general-call address `0x00` (used by `SYNC`). |
+| General call | Nodes **must** accept the general-call address `0x00` (used by `EVICT`). |
+| Other chips | The bus is for uLink nodes only. If a brain has other chips on it, the host skips their addresses (§2). |
 
-A node holds IRQ low **while its event queue is non-empty**. A host that sees IRQ
-low reads events until IRQ is released. A missed edge cannot lose an event,
-because the line stays low until the queue is drained.
+### Pin 3: `SYNC` or `IRQ`
 
-A bus without an IRQ line (the "bulk" bus) is valid: the host polls instead.
+| Port | Driven by | Meaning |
+|---|---|---|
+| `SYNC` (uMODULAR I2C-A) | host, push-pull, idle low | **rising edge = one clock tick**, high for 2 µs or longer |
+| `IRQ` (uMODULAR I2C-B) | nodes, open-drain, active-low, level-triggered | a node has events waiting |
+| none | — | the host polls; there are no staged outputs |
+
+**A node never drives pin 3 until the host has enabled it** with `SYS_LINE`
+(§4.0). After power-up and after every reset the pin is an input. This makes
+every module safe in every port: an input module in a SYNC port is polled, and an
+output module in an IRQ port applies values when they arrive.
+
+**SYNC.** The host raises the line as the first thing in its clock's tick, before
+any other work and never after a bus transfer. Late edges are late for every module
+alike, so they stay aligned with each other. A node takes the edge in its highest-priority
+interrupt, above I²C. Nodes need no crystal and no clock of their own: the edge
+is the clock. Because it has its own wire, the edge is exact while the bus is busy.
+
+**IRQ.** A node holds IRQ low **while its event queue is non-empty**. A host that
+sees IRQ low reads events until IRQ is released. A missed edge cannot lose an
+event, because the line stays low until the queue is drained. Several buses may
+share one IRQ input on the host, but then each low level costs a read on every
+bus, so don't share the line of a bus with tight timing.
 
 ## 2. Addresses
 
 | Range | Use |
 |---|---|
-| `0x00` | general call (`SYNC` only) |
+| `0x00` | general call (`EVICT` only) |
 | `0x10`–`0x3B` | **assigned** addresses (handed out by the host, persisted by the node) |
 | `0x40`–`0x4F`, `0x58`–`0x67` | **dynamic** pool (32 addresses), used before assignment |
 | everything else | reserved: `0x3C/3D` OLEDs, `0x50–57` EEPROMs, `0x68` RTC/IMU, `0x70–77` muxes |
@@ -58,6 +79,11 @@ addr = DYN[h mod 32]                             DYN = 0x40..0x4F, 0x58..0x67
 The hash must be **non-linear** in the UID. With a CRC, two UIDs whose CRCs are
 equal collide for every seed, so a re-roll could never separate them. MCUs with
 a longer unique ID use its first 12 bytes.
+
+**Addresses to skip.** A brain with other chips on the bus gives the host a list
+of up to 16 addresses. The host never sends anything to them and never assigns
+them. A node that happens to sit on one of them would be invisible, so the host
+first broadcasts `EVICT` with that list and those nodes move away (§4.1).
 
 ## 3. Framing
 
@@ -118,7 +144,7 @@ failure on a read is how a host detects an address collision.**
 | 3 | `BAD_LEN` | length wrong for the command |
 | 4 | `BAD_ARG` | argument out of range |
 | 5 | `BAD_PEC` | request PEC mismatch, command ignored |
-| 6 | `DENIED` | read-only/write-only parameter, wrong key, wrong mode |
+| 6 | `DENIED` | read-only/write-only parameter, wrong key, wrong mode, pin 3 role not supported |
 | 7 | `BAD_IMAGE` | firmware image rejected (header, CRC, type) |
 | 8 | `FLASH_ERR` | flash erase/program failed |
 
@@ -131,25 +157,38 @@ failure on a read is how a host detects an address collision.**
 | 2 | `PARAM` | app |
 | 3 | `EVENT` | app |
 | 4 | `BOOT` | bootloader only (an app answers `BAD_CMD`) |
-| 5 | `SYNC` | app, **general call only**, even command codes only |
+| 5 | `CLOCK` | app |
 
 ### 4.0 `SYS`
 
 | cmd | Name | Q | Request payload | Response payload |
 |---|---|---|---|---|
-| `0x00` | `STATUS` | Q | — | `flags u8, evt_count u8, last_cmd u8, last_result u8, drops u8` |
+| `0x00` | `STATUS` | Q | — | `flags u8, evt_count u8, last_cmd u8, last_result u8, drops u8, damaged u8` |
 | `0x01` | `IDENTIFY` | Q | — | see below (24 bytes) |
 | `0x02` | `RESET` | | `key u16 = 0x5AFE` | |
 | `0x03` | `ENTER_BOOT` | | `key u16 = 0xB007` | |
+| `0x04` | `LINE` | | `role u8`: 0 off, 1 `IRQ`, 2 `SYNC` | app only |
 
 `flags`: bit0 `EVT_PENDING`, bit1 `BOOTLOADER`, bit2 `ASSIGNED`,
-bit3 `APP_VALID` (bootloader only), bit4 `BUSY`.
+bit3 `APP_VALID` (bootloader only), bit4 `BUSY`, bit5 `OUTPUTS_OFF`,
+bit6 `LINE` (the host has sent `LINE` since the node started).
+
+- `LINE` gives pin 3 its role on this node. A node without the matching `caps`
+  bit answers `DENIED` and leaves the pin alone. The host sends `LINE` to every node,
+  with 0 when the node gets no role. A reset clears the role and the flag: a host that sees
+  the `LINE` flag cleared knows the node restarted, and sends `LINE`, `CLOCK_SET`
+  and all values again.
+- `damaged` counts the requests that arrived with a bad PEC or length, and wraps at 256.
+  Most writes read no answer, so this is how the host learns that one was lost: when the
+  count moved, it sends the node's values again.
+- `OUTPUTS_OFF`: the module holds its outputs disabled, usually because its rack
+  supply is missing. Any host can show this without knowing the module.
 
 `IDENTIFY` payload:
 
 | Off | Field | |
 |---|---|---|
-| 0 | `proto u8` | `1` |
+| 0 | `proto u8` | `2` |
 | 1 | `flags u8` | same as `STATUS` |
 | 2 | `vendor u16` | `0x0001` = midilab / uMODULAR |
 | 4 | `module_type u16` | registry in `MODULES.md` |
@@ -157,7 +196,7 @@ bit3 `APP_VALID` (bootloader only), bit4 `BUSY`.
 | 7 | `fw_major u8, fw_minor u8, fw_patch u8` | |
 | 10 | `uid[12]` | MCU unique ID |
 | 22 | `groups u8` | number of parameter descriptor groups |
-| 23 | `caps u8` | bit0 `IRQ`, bit1 `LATCH`, bit2 `BOOT` (has a uLink bootloader) |
+| 23 | `caps u8` | bit0 `IRQ` (has parameters that notify), bit1 `SYNC` (can take pin 3 as SYNC), bit2 `BOOT` (has a uLink bootloader) |
 
 ### 4.1 `ADDR`
 
@@ -166,10 +205,17 @@ bit3 `APP_VALID` (bootloader only), bit4 `BUSY`.
 | `0x10` | `RELEASE` | — | forget the assigned address, go dynamic (seed 0) |
 | `0x11` | `REROLL` | `seed u8` | go dynamic with this seed |
 | `0x12` | `ASSIGN` | `uid[12], addr u8` | **only the node whose UID matches** takes `addr` and persists it |
+| `0x14` | `EVICT` | `seed u8, addr[1..16]` | **general call, no response.** A node whose address is in the list goes dynamic |
 
 Writes are safe during a collision, because every node at the address receives
 them. That is why `ASSIGN` carries the UID and `REROLL` needs none. Every
 address change takes effect **after** the current transaction ends.
+
+`EVICT` reaches a node without touching the address it sits on. The node tries
+`seed`, `seed + 1`, … until the address it gets is not in the list. A host sends it
+before every scan round, because a re-roll can land on a skipped address again.
+The bootloader obeys it too. Its command code is even, because a general-call
+second byte with bit 0 set has a reserved meaning in the I²C spec.
 
 ### 4.2 `PARAM`
 
@@ -183,6 +229,8 @@ share a type.
 | `0x21` | `GET` | Q | `id u8, count u8` (≤ 32) | `count × u16` |
 | `0x22` | `SET` | | `id u8, count × u16` (≤ 32) | |
 | `0x23` | `NOTIFY` | | `id u8, count u8, on u8` | |
+| `0x24` | `SET_MASK` | | `id u8, mask u16, values u16…` | |
+| `0x25` | `STAGE` | | same as `SET_MASK` | |
 
 Descriptor:
 
@@ -191,15 +239,24 @@ Descriptor:
 | 0 | `first_id u8` |
 | 1 | `count u8` |
 | 2 | `type u8`: 0 `U16`, 1 `S16`, 2 `BOOL`, 3 `BITS16`, 4 `ENUM`, 5 `TRIGGER` |
-| 3 | `flags u8`: bit0 `R`, bit1 `W`, bit2 `NOTIFY` (can notify), bit3 `LATCHED`, bit4 `NOTIFY_ON` (notifying by default) |
+| 3 | `flags u8`: bit0 `R`, bit1 `W`, bit2 `NOTIFY` (can notify), bit3 `SYNC` (can be staged), bit4 `NOTIFY_ON` (notifying by default) |
 | 4 | `min u16` |
 | 6 | `max u16` |
 | 8 | `name[8]` ASCII, zero-padded, optional |
 
 - `SET` on a non-`W` id, or `GET` on a non-`R` id → `DENIED`; the whole request is rejected.
 - A `SET` value outside `[min, max]` (signed comparison for `S16`) → `BAD_ARG`.
-- A `LATCHED` parameter only **stages** on `SET`. The staged value becomes live on
-  `SYNC_LATCH` (see 4.5), so many nodes change on the same instant.
+- `SET` and `SET_MASK` apply at once. In `SET_MASK`, bit *i* of `mask` means that a
+  value for `id + i` follows, lowest bit first: up to 16 scattered values in one frame.
+- `STAGE` stores the values and applies them all on the **next SYNC edge**. It is
+  `DENIED` for a parameter without the `SYNC` flag, and on a node whose pin 3 is
+  not `SYNC`, because no edge would ever apply it.
+- A newer write replaces a value that is still staged, live or not.
+- **A frame is applied whole or not at all.** One bad id or value rejects all of it,
+  and an edge that arrives while a `STAGE` frame is being processed applies none of it.
+- A node may expose the same outputs twice, as single `BOOL`s and as one `BITS16`
+  mask. A write to either updates both. Only the mask can be staged. A live write to one
+  `BOOL` also changes that bit in a mask that is waiting, so the next edge doesn't undo it.
 - `NOTIFY` turns events on or off for ids that have the `NOTIFY` flag. Others are ignored.
 
 ### 4.3 `EVENT`
@@ -295,16 +352,22 @@ short.
 The bootloader answers at the node's persisted address (or a dynamic one), so
 several nodes on one chain can be updated without unplugging anything.
 
-### 4.5 `SYNC` (general call `0x00`, no response)
+### 4.5 `CLOCK`
 
-| cmd | Name | Payload |
+| cmd | Name | Request payload |
 |---|---|---|
-| `0x50` | `LATCH` | `group u8` (`0xFF` = all) — staged `LATCHED` values become live |
-| `0x52` | `TRANSPORT` | `state u8`: 0 stop, 1 start, 2 continue |
-| `0x54` | `TIME` | `t u32` host µs (reserved for future scheduled events) |
+| `0x50` | `SET` | `running u8` (0/1), `ppqn u16`, `next_tick u32` |
 
-Only even command codes are used, because a general-call second byte with bit 0
-set has a reserved meaning in the I²C spec.
+`next_tick` is the number of the next SYNC edge. From there the node counts edges
+by itself, so an LFO, a clock divider or an envelope on the module stays locked to
+the song. The host sends it to every SYNC node on start, stop and continue, when the
+song position jumps, and to a node that restarted.
+
+`SET` **drops every staged value**, because it belonged to another position. Send
+`CLOCK_SET` first and then `STAGE` the values of the next tick.
+
+Edges only happen while the clock runs. To apply something while it is stopped, use
+`SET`.
 
 ## 5. Host procedures
 
@@ -317,21 +380,51 @@ set has a reserved meaning in the I²C spec.
        PEC ok    → known node (UID → a)
        PEC fail  → RELEASE(a)              # two nodes kept the same address
 2. repeat up to 8 rounds:
+     EVICT(seed = round, skip list)        # only with a skip list, also once before step 1
      for a in DYNAMIC pool:
        IDENTIFY(a)
          NACK     → empty
          PEC ok   → ASSIGN(uid, next free assigned addr), verify by IDENTIFY there
          PEC fail → REROLL(a, seed = round + 1)
      stop when a round makes no REROLL
+3. for every node: LINE(role of this port, or off if the node can't do it)
 ```
+
+Addresses in the skip list are left out of every step.
 
 A host repeats step 2 on the bulk bus at a slow rate to catch hot-plugged nodes.
 
-### Realtime service (IRQ bus)
+### Outputs on a SYNC port: work one tick ahead
 
-On IRQ low, the host runs `EVENT_READ` on the IRQ-capable nodes in a fixed
-priority order and repeats while IRQ stays low (bounded rounds). Every I²C call
-uses a finite timeout.
+```
+clock tick N, first of all:      raise SYNC          → every module applies the values of tick N
+bus task, right after:           lower SYNC
+                                 STAGE the values of tick N + 1, CV first, then gates
+                                 then at most one read or one low-priority write (LEDs) at a time
+```
+
+- The edge is the only moment that matters, and it doesn't depend on the bus. A
+  `STAGE` may arrive at any time between two edges.
+- **CV goes before gates.** If the bus is overloaded and a frame arrives late, a gate
+  comes one tick late with the right pitch, never on time with the old one.
+- Values played live, with no known tick, use `SET` and are applied on arrival.
+- A module loads its hardware when the staged value arrives (DAC buffers, shift
+  registers) and only fires the trigger (LDAC, RCLK) on the edge.
+
+### Inputs
+
+On an IRQ port, the host runs `EVENT_READ` while IRQ is low, starting with the node
+after the last one it read. It never reads nodes without the `IRQ` cap. It stops
+when IRQ is released, or after a whole pass without events (a shared line that
+another bus holds low).
+
+On a port without IRQ, the host reads each input node every 2 ms with a small batch,
+and with full batches as long as they come back full. Between two reads it lets waiting
+outputs go first.
+
+Every I²C call uses a finite timeout. About every 100 ms the host reads the `STATUS`
+of one node, to learn `OUTPUTS_OFF` and to find nodes that restarted, stopped answering or
+received damaged requests. With *n* nodes on the bus it notices within *n* × 100 ms.
 
 ### Firmware update
 
@@ -346,3 +439,8 @@ locate by UID → IDENTIFY → confirm the new fw version and no BOOTLOADER flag
 
 `IDENTIFY.proto` is bumped on any incompatible change. Hosts must refuse nodes
 with an unknown major protocol version, except to reflash them.
+
+| proto | Spec | Changes |
+|---|---|---|
+| 1 | v0.1 | first draft |
+| 2 | v0.2 | pin 3 is `SYNC` or `IRQ` and off until `LINE`. `STAGE` + SYNC edge replace `LATCHED` + `LATCH`. `CLOCK_SET` replaces `TRANSPORT` and `TIME`. New: `SET_MASK`, `EVICT`, `OUTPUTS_OFF`, `STATUS.damaged` |

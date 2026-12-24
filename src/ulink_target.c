@@ -33,10 +33,12 @@ uint8_t ulink_target_flags(const ulink_target_t *t)
 	if (t->assigned) f |= ULINK_F_ASSIGNED;
 	if (t->app_valid) f |= ULINK_F_APP_VALID;
 	if (t->busy) f |= ULINK_F_BUSY;
+	if (t->outputs_off) f |= ULINK_F_OUTPUTS_OFF;
+	if (t->line_known) f |= ULINK_F_LINE;
 	return f;
 }
 
-uint8_t ulink_target_parse(ulink_target_t *t, bool gc, const uint8_t *buf, uint8_t n, ulink_req_t *req)
+static uint8_t parse(const ulink_target_t *t, bool gc, const uint8_t *buf, uint8_t n, ulink_req_t *req)
 {
 	req->gc = gc;
 	req->cmd = n ? buf[0] : ULINK_SYS_STATUS;
@@ -54,6 +56,14 @@ uint8_t ulink_target_parse(ulink_target_t *t, bool gc, const uint8_t *buf, uint8
 	req->len = len;
 	req->p = buf + 2;
 	return ULINK_OK;
+}
+
+uint8_t ulink_target_parse(ulink_target_t *t, bool gc, const uint8_t *buf, uint8_t n, ulink_req_t *req)
+{
+	uint8_t r = parse(t, gc, buf, n, req);
+	if (r != ULINK_OK)
+		t->damaged++; /* most writes read no answer: this is how the host finds out */
+	return r;
 }
 
 void ulink_target_reply(ulink_target_t *t, uint8_t result, uint8_t cmd, const uint8_t *payload, uint8_t len)
@@ -76,6 +86,7 @@ void ulink_target_reply_status(ulink_target_t *t, uint8_t result, uint8_t cmd)
 	s[2] = t->last_cmd;
 	s[3] = t->last_result;
 	s[4] = t->drops;
+	s[5] = t->damaged;
 	ulink_target_reply(t, result, cmd, s, ULINK_STATUS_LEN);
 }
 
@@ -90,14 +101,38 @@ void ulink_target_finish(ulink_target_t *t, uint8_t cmd, uint8_t result, bool re
 		ulink_target_reply_status(t, result, cmd);
 }
 
+/* move off an address the host has to leave alone (another chip lives there) */
+static void evict(ulink_target_t *t, const ulink_req_t *req)
+{
+	uint8_t n = req->len ? (uint8_t)(req->len - 1) : 0;
+	const uint8_t *skip = req->p + 1;
+	if (n == 0 || n > ULINK_EVICT_MAX || !memchr(skip, t->addr, n))
+		return;
+	for (unsigned i = 0; i < 256; i++) {
+		uint8_t seed = (uint8_t)(req->p[0] + i);
+		uint8_t a = ulink_dyn_addr(t->id.uid, seed);
+		if (memchr(skip, a, n))
+			continue;
+		t->seed = seed;
+		t->assigned = false;
+		t->pending_persist = true;
+		t->pending_addr = a;
+		return;
+	}
+}
+
 bool ulink_target_handle_common(ulink_target_t *t, const ulink_req_t *req, uint8_t *result, bool *replied)
 {
 	const uint8_t *p = req->p;
 	*replied = false;
 	*result = ULINK_OK;
 
-	if (req->gc)
-		return false;
+	if (req->gc) {
+		if (req->cmd != ULINK_ADDR_EVICT)
+			return false;
+		evict(t, req);
+		return true;
+	}
 
 	switch (req->cmd) {
 	case ULINK_SYS_STATUS:

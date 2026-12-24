@@ -96,10 +96,15 @@ static uint8_t do_write(ulink_boot_t *b, const ulink_req_t *r)
 void ulink_boot_on_receive(ulink_boot_t *b, bool gc, const uint8_t *buf, uint8_t len)
 {
 	ulink_req_t r;
-	if (gc || len == 0)
-		return; /* the bootloader ignores broadcasts and probes */
-	uint8_t result = ulink_target_parse(&b->t, false, buf, len, &r);
+	if (len == 0)
+		return; /* address-only probe */
+	uint8_t result = ulink_target_parse(&b->t, gc, buf, len, &r);
 	bool replied = false;
+	if (gc) {
+		if (result == ULINK_OK)
+			ulink_target_handle_common(&b->t, &r, &result, &replied); /* EVICT */
+		return;
+	}
 
 	if (result == ULINK_OK && !ulink_target_handle_common(&b->t, &r, &result, &replied)) {
 		if (b->t.busy && ULINK_SVC(r.cmd) == ULINK_SVC_BOOT && r.cmd != ULINK_BOOT_INFO) {

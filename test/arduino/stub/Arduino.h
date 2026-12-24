@@ -15,6 +15,7 @@
 #define OUTPUT 1
 #define INPUT_PULLUP 2
 #define FALLING 2
+#define RISING 3
 #define MSBFIRST 1
 #define SPI_MODE0 0
 
@@ -31,6 +32,11 @@ void digitalWrite(uint8_t pin, uint8_t level);
 int digitalRead(uint8_t pin);
 int analogRead(uint8_t pin);
 #define bitRead(v, b) (((v) >> (b)) & 0x01)
+/* one pin interrupt: SYNC on an expander */
+extern void (*stub_isr)();
+#define digitalPinToInterrupt(p) (p)
+static inline void attachInterrupt(int, void (*f)(), int) { stub_isr = f; }
+static inline void detachInterrupt(int) { stub_isr = nullptr; }
 static inline void noInterrupts() {}
 static inline void interrupts() {}
 #endif
