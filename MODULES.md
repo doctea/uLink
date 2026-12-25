@@ -18,9 +18,9 @@ the `.ulf` header before any flash is touched. Ids are never reused.
 | module_type | Module | Port | Parameters |
 |---|---|---|---|
 | `0x0010` | `track_strip` — 24 buttons + 24 LEDs | `I2C-B` | `0–23` button `BOOL R NOTIFY` · `32–55` led `U16 W 0–255` |
-| `0x0020` | `gate16` — 16 gate outs | `I2C-A` | `0–15` gate `BOOL W` · `16–31` gate length ms `U16 W` · `32` gates `BITS16 W SYNC` (all 16) · LEDs |
+| `0x0020` | `gate16` — 16 gate outs | `I2C-A` | `0–15` gate `BOOL W` · `16–31` gate length ms `U16 W` · `32` gates `BITS16 W SYNC` (all 16) · `33` fire `TRIGGER W SYNC` (all 16) · LEDs |
 | `0x0021` | `cv16` — 16 CV outs (`DAC81416`) | `I2C-A` | `0–15` cv `S16 W SYNC` · `16–31` range `ENUM W` · `32–47` slew `U16 W` · LEDs · per-channel LFO rate/shape (on-bridge) |
-| `0x0022` | `cv8gate8` (`DAC81408`) | `I2C-A` | `0–7` cv `S16 W SYNC` · `8–15` gate `BOOL W` · `16–23` range `ENUM W` · `32` gates `BITS16 W SYNC` (all 8) · LEDs |
+| `0x0022` | `cv8gate8` (`DAC81408`) | `I2C-A` | `0–7` cv `S16 W SYNC` · `8–15` gate `BOOL W` · `16–23` range `ENUM W` · `32` gates `BITS16 W SYNC` (all 8) · `33` fire `TRIGGER W SYNC` (all 8) · `40–47` gate length ms `U16 W` · LEDs |
 
 The contracts in [`modules/`](modules/) are the exact version of this table, with a name for
 every parameter: `track_strip.h`, `gate16.h`, `cv16.h`, `cv8gate8.h`.
@@ -96,6 +96,13 @@ therefore needs a deep input queue (64 messages or more) and a time stamp on eac
   since, shift them again before the next edge.
 - **Gates** have both forms, single `BOOL`s and one `BITS16` for all of them
   (see the contract of `gate16`). The clock drives the mask. The single ones are for live playing.
+  Both are levels: the gate stays as it is until the brain changes it.
+- **Timed gates** are fired, not set. *Fire* is a `TRIGGER` with one bit per gate: a 1 starts that
+  gate for its *length*, a 0 leaves it alone, and the module ends it by itself. The jack is high
+  while the level is on **or** the fired gate runs. Firing a gate that is still running ends it and
+  starts it again after a gap of about 1 ms, so the next module sees a new edge. A trigger is sent
+  every time and is never repeated after a damaged frame or a restart, so a finished note can't
+  come back. The brain sets all the bits of a tick in one call: a second call replaces the first.
 - **Live values must not fire waiting ones.** A live CV write may update only its own channel.
   If the DAC can't do that, trigger, and then load the waiting values again.
 - **LEDs follow their own output** by default, with no bus traffic: gate on or off, CV

@@ -463,6 +463,54 @@ static void test_both_sides(void)
 	CHECK_EQ(fired, 3);
 }
 
+/* timed gates are fired: the same note again is a new gate, and a finished one never comes back */
+static uint16_t fire_loaded;
+static int notes;
+static void fire_stage(void *u, uint8_t id, uint16_t v)
+{
+	(void)u;
+	if (id == GATE16_FIRE)
+		fire_loaded = v;
+}
+static void fire_sync(void *u, uint32_t tick)
+{
+	(void)u; (void)tick;
+	notes += fire_loaded & 1;
+	fire_loaded = 0;
+}
+static void test_fire(void)
+{
+	setup();
+	ulink_brain_scan(&b);
+	ulink_node_set_callbacks(&gates.node, NULL, fire_sync, NULL);
+	ulink_node_on_stage(&gates.node, fire_stage);
+	notes = 0;
+	fire_loaded = 0;
+	ulink_brain_clock(&b, true, 96, 0);
+	service();
+	for (int i = 1; i <= 3; i++) {
+		CHECK(ulink_brain_set(&b, GATES, GATE16_FIRE, 1));
+		service();
+		ulink_sim_sync(&bus[A]);
+		CHECK_EQ(notes, i);
+	}
+	/* a damaged frame, later: every value is sent again, but not the notes */
+	bus[A].corrupt_req = 1;
+	ulink_brain_set(&b, GATES, GATE16_LENGTH, 20);
+	service();
+	pass(4);
+	CHECK_EQ(at(&gates, GATE16_LENGTH), 20);
+	ulink_sim_sync(&bus[A]);
+	CHECK_EQ(notes, 3);
+	/* the song jumps while another gate waits */
+	ulink_brain_set(&b, GATES, GATE16_FIRE, 2);
+	service();
+	ulink_brain_clock(&b, true, 96, 0);
+	service();
+	ulink_sim_sync(&bus[A]);
+	CHECK_EQ(notes, 3);
+}
+
 static void test_unplugged(void)
 {
 	setup();
@@ -637,6 +685,7 @@ int main(void)
 	test_damaged();
 	test_restart();
 	test_restart_polled();
+	test_fire();
 	test_unplugged();
 	test_both_sides();
 	test_nack();
