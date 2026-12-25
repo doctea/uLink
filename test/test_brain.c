@@ -490,6 +490,23 @@ static void test_unplugged(void)
 	CHECK_EQ(at(&cv, CV16_OUT), 119);
 }
 
+/* a CV value is signed, in steps of 1/3 mV: every note is a whole number, also below 0 V */
+static void test_cv_unit(void)
+{
+	setup();
+	ulink_brain_scan(&b);
+	static const int volts[] = { -10, -5, -1, 0, 1, 5, 10 };
+	for (unsigned i = 0; i < sizeof(volts) / sizeof(volts[0]); i++) {
+		int v = volts[i] * ULINK_CV_VOLT - ULINK_CV_SEMITONE;
+		CHECK(ulink_brain_set(&b, CV, CV16_OUT, (uint16_t)v));
+		service();
+		CHECK_EQ((int16_t)at(&cv, CV16_OUT), v);
+		CHECK_EQ((int16_t)ulink_brain_get(&b, CV, CV16_OUT), v);
+	}
+	CHECK_EQ(12 * ULINK_CV_SEMITONE, ULINK_CV_VOLT);
+	CHECK(!ulink_brain_set(&b, CV, CV16_RANGE, ULINK_CV_UNI5 + 1));
+}
+
 /* one write that got no answer */
 static void test_nack(void)
 {
@@ -639,6 +656,7 @@ int main(void)
 	test_restart_polled();
 	test_unplugged();
 	test_both_sides();
+	test_cv_unit();
 	test_nack();
 	test_set_during_transfer();
 	test_queue_full();

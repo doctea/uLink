@@ -1,18 +1,19 @@
 /*
  * cv8gate8: 8 CV and 8 gate outputs with one RGB LED each. Goes on the SYNC port (uMODULAR I2C-A).
  * Contract between the brain and the module's firmware, see ulink_contract_t.
- * DRAFT until the module's firmware lands: the unit of CV8GATE8_CV and the list of ranges are open.
+ * DRAFT until the module's firmware lands.
  * MIT License - (c) 2026 - Romulo Silva - contact@midilab.co
  */
 #ifndef ULINK_MODULE_CV8GATE8_H
 #define ULINK_MODULE_CV8GATE8_H
 
 #include "../src/ulink.h"
+#include "cv.h"
 
 enum {
-	CV8GATE8_CV = 0,            /* 0..7: signed, waits for SYNC */
+	CV8GATE8_CV = 0,            /* 0..7: signed, 1/3 mV per step, waits for SYNC */
 	CV8GATE8_GATE = 8,          /* 8..15: one gate, at once. For live playing */
-	CV8GATE8_RANGE = 16,        /* 16..23: output range of a CV */
+	CV8GATE8_RANGE = 16,        /* 16..23: output range of a CV, ULINK_CV_* */
 	CV8GATE8_ALL = 32,          /* bit i = gate i, waits for SYNC. For everything the clock plays */
 	CV8GATE8_LED = 48,          /* 48..55 CV, 56..63 gates: RGB565, shown while its override bit is set */
 	CV8GATE8_LED_OVERRIDE = 64  /* bit i = LED i shows CV8GATE8_LED instead of its output */

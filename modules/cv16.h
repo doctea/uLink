@@ -1,17 +1,18 @@
 /*
  * cv16: 16 CV outputs with one RGB LED each. Goes on the SYNC port (uMODULAR I2C-A).
  * Contract between the brain and the module's firmware, see ulink_contract_t.
- * DRAFT until the module's firmware lands: the unit of CV16_OUT and the list of ranges are open.
+ * DRAFT until the module's firmware lands.
  * MIT License - (c) 2026 - Romulo Silva - contact@midilab.co
  */
 #ifndef ULINK_MODULE_CV16_H
 #define ULINK_MODULE_CV16_H
 
 #include "../src/ulink.h"
+#include "cv.h"
 
 enum {
-	CV16_OUT = 0,           /* 0..15: signed, waits for SYNC */
-	CV16_RANGE = 16,        /* 16..31: output range */
+	CV16_OUT = 0,           /* 0..15: signed, 1/3 mV per step, waits for SYNC */
+	CV16_RANGE = 16,        /* 16..31: output range, ULINK_CV_* */
 	CV16_SLEW = 32,         /* 32..47: slew time in ms */
 	CV16_LED = 48,          /* 48..63: RGB565, shown while its override bit is set */
 	CV16_LED_OVERRIDE = 64  /* bit i = LED i shows CV16_LED instead of its output */

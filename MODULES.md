@@ -101,9 +101,13 @@ therefore needs a deep input queue (64 messages or more) and a time stamp on eac
 - **LEDs follow their own output** by default, with no bus traffic: gate on or off, CV
   level and polarity. The brain takes over single LEDs by setting their bit in *led
   override* and writing an RGB565 colour. Gamma and brightness are the module's work.
-- **CV unit:** all CV modules use the same one, in volts and independent of the DAC. The
-  value is set by the developer of the first CV module and will be written here.
-- **CV range** is a per-channel `ENUM`, for modules with more than one range.
+- **CV unit:** all CV modules use the same one, in volts and independent of the DAC: a signed
+  16-bit value in steps of **1/3 mV**, so 1 V is 3000, a semitone is 250 and -5 V is -15000.
+  [`modules/cv.h`](modules/cv.h) has the names. `getParam()` returns a `uint16_t`: read a CV as
+  `(int16_t)uLink.getParam(...)`.
+- **CV range** is a per-channel `ENUM`, for modules with more than one range: 0 is -10 to +10 V,
+  1 is -5 to +5 V, 2 is 0 to +10 V and 3 is 0 to +5 V. The range never changes the unit. A value
+  outside it stops at its end.
 - **Calibration** (offset and gain per channel) is stored and applied on the module. The
   brain never sees it.
 - **Outputs off:** outputs stay disabled until the bridge and the output supply are both

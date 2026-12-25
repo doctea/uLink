@@ -476,7 +476,7 @@ they compile to nothing there. Firmware uses `src/`, `cpp/`, `modules/` and `hal
 | host / node / boot cores | tested on the simulator: 16-node random enumeration ×300, forced collisions, events/acks, SYNC and staging, skipped addresses, flash with power loss and bus stalls |
 | brain (`ulink_brain`) | tested on the simulator: restarts, damaged frames, unplugged and updated modules, changes in the middle of a transfer |
 | `ulink::Link` (Arduino) | both ends tested against each other on a stub. The ESP32 tasks compile for the ESP32-S3, **not yet run on one** |
-| contracts (`modules/`) | drafts until each module's firmware lands. Open on the CV modules: the unit of a CV and the list of ranges |
+| contracts (`modules/`) | drafts until each module's firmware lands. |
 | PY32 node port (`hal/py32`) | compiles for the PY32F003, tested on a model of the I²C peripheral. **Never run on silicon.** Open: replies at 400 kHz with stretching, general call, SYNC under load |
 | PY32 bootloader port | not started, waits on the phase 0 silicon test (VTOR, flash IAP). First boards are flashed over SWD |
 | uCtrl | `uCtrl.link` passes everything on to `ulink::Link`, tested on the host in both roles |
