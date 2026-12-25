@@ -98,7 +98,7 @@ bool ulink_node_init(ulink_node_t *n, const ulink_target_hal_t *hal, void *ctx,
 void ulink_node_set_callbacks(ulink_node_t *n, ulink_write_cb_t on_write, ulink_sync_cb_t on_sync, void *user);
 /* on_stage: a value for the next edge arrived, preload the hardware with it. on_sync then fires
  * it, so with on_stage set on_write and take_dirty only report live values. May be called again before the
- * edge with another value for the same id: the last one counts */
+ * edge with another value for the same id: the last one counts. 0 for a TRIGGER: nothing to fire */
 void ulink_node_on_stage(ulink_node_t *n, ulink_write_cb_t on_stage);
 /* done by ulink_node_init() from the contract: mask_id (BITS16) and first_id.. (count BOOLs, <= 16) are the same outputs: a write to either
  * updates both. The callbacks and take_dirty only ever report mask_id. Only the mask can be staged */

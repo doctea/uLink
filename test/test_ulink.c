@@ -467,6 +467,44 @@ static void test_preload(void)
 	CHECK_EQ(ulink_host_query(&host, nodes[gate].addr, ULINK_PARAM_STAGE, p, 5, ULINK_STATUS_LEN), ULINK_DENIED);
 }
 
+/* a staged trigger that a CLOCK_SET drops must not leave the previous one in the hardware */
+static uint16_t trig_loaded;
+static int trig_fired;
+static void trig_stage(void *u, uint8_t id, uint16_t v) { (void)u; (void)id; trig_loaded = v; }
+static void trig_sync(void *u, uint32_t tick)
+{
+	(void)u; (void)tick;
+	if (trig_loaded)
+		trig_fired++;
+	trig_loaded = 0;
+}
+static void test_staged_trigger(void)
+{
+	static const ulink_desc_t g[] = {
+		{ 0, 1, ULINK_T_TRIGGER, ULINK_P_W | ULINK_P_SYNC, 0, 0xFFFF, "fire" }
+	};
+	setup(0, NULL);
+	ulink_identity_t id = ident_for(1);
+	ulink_sim_dev_init(&devs[0], &id, g, 1);
+	ulink_sim_dev_factory_image(&devs[0], factory, sizeof(factory), 1, 0, 0);
+	ulink_sim_attach(&bus, &devs[0]);
+	host.line = ULINK_LINE_SYNC;
+	CHECK_EQ(ulink_host_enumerate(&host), 1);
+	ulink_node_set_callbacks(&devs[0].node, NULL, trig_sync, NULL);
+	ulink_node_on_stage(&devs[0].node, trig_stage);
+	trig_fired = 0;
+	trig_loaded = 0;
+	uint16_t v = 1;
+	CHECK_EQ(ulink_host_stage(&host, 0, 0, 1, &v), 0);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(trig_fired, 1);
+	v = 2;
+	CHECK_EQ(ulink_host_stage(&host, 0, 0, 1, &v), 0);
+	CHECK_EQ(ulink_host_clock_node(&host, 0, true, 96, 0), 0);
+	ulink_sim_sync(&bus);
+	CHECK_EQ(trig_fired, 1);
+}
+
 /* the wrong port: a CV module where pin 3 is IRQ still works, on arrival */
 static void test_wrong_port(void)
 {
@@ -873,6 +911,7 @@ int main(void)
 		{ "events", test_events },
 		{ "sync", test_sync },
 		{ "preload", test_preload },
+		{ "staged_trigger", test_staged_trigger },
 		{ "wrong_port", test_wrong_port },
 		{ "stage_not_torn", test_stage_not_torn },
 		{ "set_mask", test_set_mask },

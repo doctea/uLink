@@ -258,13 +258,16 @@ static uint8_t do_clock(ulink_node_t *n, const ulink_req_t *r)
 	if (r->len != ULINK_CLOCK_LEN)
 		return ULINK_BAD_LEN;
 	/* what is staged belonged to another position: drop it, and put the live value back into
-	 * hardware that was loaded with it */
+	 * hardware that was loaded with it. A trigger has no live value: loading its last one would
+	 * fire it again on the next edge */
 	for (unsigned id = 0; id < ULINK_NODE_MAX_PARAMS; id++) {
 		if (!BIT_GET(n->staged_mask, id))
 			continue;
 		set_staged(n, (uint8_t)id, false);
-		if (n->on_stage)
-			n->on_stage(n->user, (uint8_t)id, n->value[id]);
+		if (n->on_stage) {
+			const ulink_desc_t *d = find_id(n, id);
+			n->on_stage(n->user, (uint8_t)id, d && d->type == ULINK_T_TRIGGER ? 0 : n->value[id]);
+		}
 	}
 	n->ppqn = ulink_get16(r->p + 1);
 	n->next_tick = ulink_get32(r->p + 3);
